@@ -1,0 +1,83 @@
+[
+  {
+    "case_id": "case_sqlite_fts5",
+    "query": "How does SQLite FTS5 implement BM25 ranking and which tokenizers does it support?",
+    "expected_complexity": "simple",
+    "expected_mode": "single",
+    "key_facts": [
+      "FTS5 is an SQLite virtual table module maintaining an inverted index over document rowids and positions.",
+      "The built-in bm25(table) auxiliary function scores matches using Okapi BM25 and returns negative numbers so ORDER BY bm25(tbl) ASC sorts best matches first.",
+      "Built-in tokenizers include unicode61 (default), ascii, porter (English stemming), and trigram (substring matching).",
+      "External content and contentless tables avoid duplicating raw text while keeping indexes synchronized via triggers."
+    ],
+    "rubric": "Should accurately explain FTS5 BM25 negative-score sorting, list all four core tokenizers (unicode61, ascii, porter, trigram), and cite retrieved documentation."
+  },
+  {
+    "case_id": "case_pydantic_v2",
+    "query": "What are the core validation APIs and TypeAdapter features in Pydantic v2?",
+    "expected_complexity": "simple",
+    "expected_mode": "single",
+    "key_facts": [
+      "Pydantic v2 delegates validation and serialization to pydantic-core written in Rust.",
+      "model_validate() and model_validate_json() parse dicts and JSON strings into BaseModel instances.",
+      "model_dump() and model_dump_json() serialize models for caches, JSONL traces, and checkpoints.",
+      "TypeAdapter validates and serializes non-BaseModel types such as list[T] or unions without wrapper models.",
+      "Field constraints and model_json_schema() support contract-first structured outputs."
+    ],
+    "rubric": "Should concisely summarize Pydantic v2 Rust core, BaseModel validation/serialization methods, TypeAdapter, and JSON schema support with inline citations."
+  },
+  {
+    "case_id": "case_vllm_vs_sglang",
+    "query": "Compare vLLM PagedAttention vs SGLang RadixAttention for structured JSON and multi-turn serving.",
+    "expected_complexity": "compare",
+    "expected_mode": "pipeline",
+    "key_facts": [
+      "vLLM uses PagedAttention with fixed-size KV blocks, continuous batching, and Automatic Prefix Caching (APC).",
+      "SGLang uses RadixAttention to retain KV caches in an LRU-managed radix tree across multi-turn conversations and agent loops.",
+      "SGLang accelerates structured JSON decoding using a compressed Finite State Machine (FSM) and xgrammar, while vLLM supports xgrammar, outlines, and lm-format-enforcer.",
+      "vLLM leads in model architecture breadth and hardware backends (NVIDIA, ROCm, TPU, CPU), whereas SGLang often achieves higher throughput on structured agentic loops on NVIDIA GPUs."
+    ],
+    "rubric": "Should present a balanced side-by-side comparison across KV-cache reuse, constrained JSON decoding, scheduling, and operational/hardware tradeoffs."
+  },
+  {
+    "case_id": "case_single_vs_multi_agent",
+    "query": "Compare single-agent ReAct loops vs fixed pipeline and multi-agent orchestrator-worker architectures.",
+    "expected_complexity": "compare",
+    "expected_mode": "pipeline",
+    "key_facts": [
+      "Single-Agent ReAct has minimal coordination overhead and low token cost for focused lookups, but suffers context bloat on broad multi-source queries.",
+      "Fixed Fan-Out Pipelines plan subtasks once and run workers in parallel for predictable cost, but cannot adapt when initial searches miss key facts.",
+      "Iterative Orchestrator-Worker architectures run multi-round search, assess evidence gaps, and spawn follow-up subagents in isolated context windows.",
+      "Multi-agent systems trade roughly 4x to 15x higher token consumption for higher recall on complex breadth-first tasks, making adaptive routing important."
+    ],
+    "rubric": "Should directly compare all three architectures across coordination overhead, adaptability, context isolation, recall, and token amplification tradeoffs."
+  },
+  {
+    "case_id": "case_mas_failure_modes",
+    "query": "Analyze the primary failure modes in multi-agent research systems and the deterministic guardrails that mitigate them.",
+    "expected_complexity": "complex",
+    "expected_mode": "agentic",
+    "key_facts": [
+      "Unbounded reflection loops and excessive subagent spawning cause token and USD budget exhaustion unless capped by deterministic budget trackers and spawn limits.",
+      "Cascading timeouts and transient tool errors are mitigated by per-call timeouts, exponential backoff retries, and disk caching.",
+      "Malformed JSON outputs are isolated via Pydantic v2 schema validation and bounded JSON-repair retries.",
+      "Hallucinated or unsupported citations are detected by a dedicated citation verification pass checking claims against retrieved SourceDocuments.",
+      "Kill switches and per-stage checkpoints enable safe abort and partial recovery."
+    ],
+    "rubric": "Should deeply analyze concrete failure categories (budget amplification, timeouts, parse errors, hallucinated citations, runaway subagents) paired with specific non-LLM guardrails."
+  },
+  {
+    "case_id": "case_bounded_mas_design",
+    "query": "Design a bounded multi-agent research system with adaptive routing, cross-run memory, citation grounding, and ablation evals.",
+    "expected_complexity": "complex",
+    "expected_mode": "agentic",
+    "key_facts": [
+      "Adaptive routing classifies queries into single, pipeline, or agentic execution modes to balance cost and recall.",
+      "A deterministic ControlLayer outside LLM prompts enforces token/USD budgets, concurrency semaphores, total subagent caps, timeouts, retries, and kill switches.",
+      "Cross-run memory persists verified findings in SQLite FTS5 using WAL mode and short-lived connections under asyncio.Lock and asyncio.to_thread.",
+      "A dedicated citation grounding stage verifies claims against deduplicated SourceDocuments and computes citation_coverage.",
+      "Observability combines JSONL trace events, deterministic failure taxonomy classification, and multi-arm ablation benchmarks scored by an LLM-as-a-Judge."
+    ],
+    "rubric": "Should synthesize an end-to-end architecture integrating routing, bounded control, SQLite FTS5 persistence, citation verification, tracing, and multi-arm evaluation."
+  }
+]
