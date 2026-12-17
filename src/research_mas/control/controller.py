@@ -50,7 +50,7 @@ def _is_retryable_tool_error(exc: BaseException, *, step_name: str) -> bool:
     status_code = getattr(response, "status_code", None)
     if isinstance(status_code, int) and 400 <= status_code < 500:
         return False
-    if step_name == "fetch" and (
+    if step_name in ("fetch", "web_fetch") and (
         isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__
     ):
         return False

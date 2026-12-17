@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Sequence
 from typing import Any
 
+from pydantic import ValidationError
+
 from research_mas.schemas import RunState, TraceEvent
 from research_mas.tools.base import BaseTool, ToolContext, ToolResult
+from research_mas.tools.cache import DiskCache
 
 
 class ToolAuthorizationError(PermissionError):
@@ -30,13 +34,19 @@ def _format_schema_fields(tool: BaseTool) -> str:
 
 
 class ToolBelt:
-    """Scoped, least-privilege tool interface bound to a specific agent role."""
+    """Scoped, least-privilege tool executor bound to a specific agent role.
+
+    Enforces authorization, schema validation, middleware hooks, HITL gates,
+    DiskCache lookup/persistence, backend throttling, ControlLayer guards/retries,
+    and TraceLogger emission uniformly for every tool.
+    """
 
     def __init__(
         self,
         agent_role: str,
         tools: dict[str, BaseTool],
         *,
+        cache: DiskCache | None = None,
         control: Any = None,
         tracer: Any = None,
         middleware: Any = None,
@@ -44,8 +54,9 @@ class ToolBelt:
     ) -> None:
         self.agent_role = agent_role
         self._tools: dict[str, BaseTool] = dict(tools)
+        self.cache = cache
         self.control = control
-        self.tracer = tracer
+        self.tracer = tracer if tracer is not None else getattr(control, "tracer", None)
         self.middleware = middleware
         self.hitl = hitl
 
@@ -74,6 +85,7 @@ class ToolBelt:
         return ToolBelt(
             self.agent_role,
             scoped,
+            cache=self.cache,
             control=self.control,
             tracer=self.tracer,
             middleware=self.middleware,
@@ -92,6 +104,30 @@ class ToolBelt:
             )
         return "\n".join(lines)
 
+    def _log_cache_hit(
+        self,
+        *,
+        step_name: str,
+        ctx: ToolContext,
+        latency_ms: float,
+        metadata: dict[str, Any],
+    ) -> None:
+        if self.tracer is None:
+            return
+        self.tracer.log(
+            TraceEvent(
+                run_id=self.tracer.run_id,
+                component="tool",
+                step_name=step_name,
+                agent_id=ctx.agent_id,
+                round_idx=ctx.round_idx,
+                latency_ms=latency_ms,
+                status="ok",
+                cache_hit=True,
+                metadata=metadata,
+            )
+        )
+
     async def call(
         self,
         tool_name: str,
@@ -100,7 +136,7 @@ class ToolBelt:
         ctx: ToolContext | None = None,
         state: RunState | None = None,
     ) -> ToolResult:
-        """Authorize, validate, guard, HITL-check, and execute a tool call."""
+        """Authorize, validate, guard, HITL-check, cache, and execute a tool call."""
         context = ctx or ToolContext()
         if tool_name not in self._tools:
             if self.tracer is not None:
@@ -126,6 +162,9 @@ class ToolBelt:
 
         tool = self._tools[tool_name]
         validated = tool.args_schema.model_validate(raw_args or {})
+
+        if self.control is not None:
+            self.control.check_can_continue()
 
         if self.middleware is not None:
             guarded_args = await self.middleware.run_before_tool(
@@ -169,7 +208,63 @@ class ToolBelt:
                     merged_args = {**args_dict, **resp.modifications}
                     validated = tool.args_schema.model_validate(merged_args)
 
-        result = await tool.execute(validated, context)
+        ckey: str | None = None
+        namespace = tool.cache_namespace or tool.name
+        if tool.cacheable and self.cache is not None:
+            ckey = tool.cache_key(validated)
+            if ckey is not None:
+                t0 = time.perf_counter()
+                cached_json = await self.cache.get(namespace, ckey)
+                if cached_json is not None:
+                    try:
+                        cached_result, healed_json = tool.deserialize_cache(
+                            cached_json, validated, context
+                        )
+                    except (ValueError, ValidationError):
+                        cached_result, healed_json = None, None
+                    if cached_result is not None:
+                        if healed_json is not None:
+                            await self.cache.set(namespace, ckey, healed_json)
+                        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                        self._log_cache_hit(
+                            step_name=tool.name,
+                            ctx=context,
+                            latency_ms=latency_ms,
+                            metadata=tool.trace_metadata(validated, cached_result),
+                        )
+                        if self.middleware is not None:
+                            cached_result = await self.middleware.run_after_tool(
+                                tool_name,
+                                validated.model_dump(),
+                                cached_result,
+                                context,
+                                state=state,
+                            )
+                        return cached_result
+
+        async def _execute_live() -> ToolResult:
+            return await tool.execute(validated, context)
+
+        async def _invoke_with_control() -> ToolResult:
+            if self.control is not None:
+                return await self.control.call_tool(
+                    _execute_live,
+                    component="tool",
+                    step_name=tool.name,
+                    agent_id=context.agent_id,
+                    round_idx=context.round_idx,
+                    cache_hit=False,
+                    metadata=tool.trace_metadata(validated),
+                    **tool.call_options(self.control),
+                )
+            return await _execute_live()
+
+        throttle_ctx = tool.throttle()
+        if throttle_ctx is not None:
+            async with throttle_ctx:
+                result = await _invoke_with_control()
+        else:
+            result = await _invoke_with_control()
 
         if self.middleware is not None:
             result = await self.middleware.run_after_tool(
@@ -179,6 +274,11 @@ class ToolBelt:
                 context,
                 state=state,
             )
+
+        if tool.cacheable and self.cache is not None and ckey is not None:
+            serialized = tool.serialize_cache(result)
+            if serialized is not None:
+                await self.cache.set(namespace, ckey, serialized)
 
         return result
 
@@ -221,6 +321,7 @@ class ToolPool:
         agent_role: str,
         allowed_tools: Sequence[str] | None = None,
         *,
+        cache: DiskCache | None = None,
         control: Any = None,
         tracer: Any = None,
         middleware: Any = None,
@@ -240,6 +341,7 @@ class ToolPool:
         return ToolBelt(
             agent_role,
             scoped,
+            cache=cache,
             control=control,
             tracer=tracer,
             middleware=middleware,

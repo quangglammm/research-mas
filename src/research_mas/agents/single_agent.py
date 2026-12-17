@@ -19,8 +19,6 @@ from research_mas.schemas import (
     merge_sources,
 )
 from research_mas.tools.base import ToolContext
-from research_mas.tools.builtins import WebFetchTool, WebSearchTool
-from research_mas.tools.layer import ToolLayer
 from research_mas.tools.registry import ToolAuthorizationError, ToolBelt
 
 
@@ -47,30 +45,14 @@ class SingleAgentArm:
     def __init__(
         self,
         llm: LLMClient,
-        tools: ToolLayer | None,
+        tool_belt: ToolBelt,
         control: ControlLayer,
         checkpoints: CheckpointStore,
-        *,
-        tool_belt: ToolBelt | None = None,
     ) -> None:
         self.llm = llm
-        self.tools = tools
+        self.tool_belt = tool_belt
         self.control = control
         self.checkpoints = checkpoints
-        if tool_belt is not None:
-            self.tool_belt = tool_belt
-        elif tools is not None:
-            self.tool_belt = ToolBelt(
-                "single_agent",
-                {
-                    "web_search": WebSearchTool(tools),
-                    "web_fetch": WebFetchTool(tools),
-                },
-                control=control,
-                tracer=control.tracer,
-            )
-        else:
-            raise ValueError("SingleAgentArm requires either `tool_belt` or `tools`.")
 
     async def run(self, state: RunState) -> list[SubagentFindings]:
         """Execute bounded single-agent ReAct research and checkpoint findings."""

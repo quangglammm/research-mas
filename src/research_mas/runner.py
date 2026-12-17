@@ -55,7 +55,6 @@ from research_mas.tools.builtins import (
 )
 from research_mas.tools.cache import DiskCache
 from research_mas.tools.fetch import FetchBackend, HttpTrafilaturaFetcher, MockFetcher
-from research_mas.tools.layer import ToolLayer
 from research_mas.tools.registry import ToolPool
 from research_mas.tools.search import (
     DuckDuckGoSearchBackend,
@@ -295,23 +294,17 @@ class ResearchSystem:
             )
         control.middleware = middleware
 
-        tools = ToolLayer(
-            self.search_backend,
-            self.fetch_backend,
-            self.cache,
-            control,
-            tracer,
-            fetch_max_chars=self.config.storage.fetch_max_chars,
-        )
-
         pool = ToolPool()
         if self.tool_pool is not None:
             for custom_tool in self.tool_pool.list_tools():
                 pool.register(custom_tool)
         for builtin_tool in (
-            WebSearchTool(tools),
-            WebFetchTool(tools),
-            KnowledgeSearchTool(self.knowledge_store, control),
+            WebSearchTool(self.search_backend),
+            WebFetchTool(
+                self.fetch_backend,
+                max_chars=self.config.storage.fetch_max_chars,
+            ),
+            KnowledgeSearchTool(self.knowledge_store),
         ):
             if not pool.has(builtin_tool.name):
                 pool.register(builtin_tool)
@@ -332,6 +325,7 @@ class ResearchSystem:
         single_belt = pool.bind(
             "single_agent",
             single_policy,
+            cache=self.cache,
             control=control,
             tracer=tracer,
             middleware=middleware,
@@ -340,6 +334,7 @@ class ResearchSystem:
         subagent_belt = pool.bind(
             "search_subagent",
             subagent_policy,
+            cache=self.cache,
             control=control,
             tracer=tracer,
             middleware=middleware,
@@ -347,12 +342,8 @@ class ResearchSystem:
         )
 
         classifier = QueryClassifier(self.llm, control, tracer)
-        subagent = SearchSubagent(
-            self.llm, tools, control, tool_belt=subagent_belt
-        )
-        single_arm = SingleAgentArm(
-            self.llm, tools, control, self.checkpoints, tool_belt=single_belt
-        )
+        subagent = SearchSubagent(self.llm, subagent_belt, control)
+        single_arm = SingleAgentArm(self.llm, single_belt, control, self.checkpoints)
         pipeline_arm = FixedFanOutPipelineArm(
             self.llm,
             subagent,
@@ -379,7 +370,6 @@ class ResearchSystem:
             "hitl": hitl,
             "middleware": middleware,
             "tool_pool": pool,
-            "tools": tools,
             "classifier": classifier,
             "single_arm": single_arm,
             "pipeline_arm": pipeline_arm,

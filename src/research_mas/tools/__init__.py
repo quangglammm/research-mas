@@ -1,4 +1,4 @@
-"""Tool layer exports: caching, web search, page fetching, tool pool, and ToolBelts."""
+"""Tool exports: caching, backends, tools, tool pool, and least-privilege ToolBelts."""
 
 from research_mas.tools.base import BaseTool, ToolContext, ToolResult
 from research_mas.tools.builtins import (
@@ -8,7 +8,6 @@ from research_mas.tools.builtins import (
 )
 from research_mas.tools.cache import DiskCache
 from research_mas.tools.fetch import FetchBackend, HttpTrafilaturaFetcher, MockFetcher
-from research_mas.tools.layer import ToolLayer
 from research_mas.tools.registry import ToolAuthorizationError, ToolBelt, ToolPool
 from research_mas.tools.search import (
     DuckDuckGoSearchBackend,
@@ -29,7 +28,6 @@ __all__ = [
     "ToolAuthorizationError",
     "ToolBelt",
     "ToolContext",
-    "ToolLayer",
     "ToolPool",
     "ToolResult",
     "WebFetchTool",

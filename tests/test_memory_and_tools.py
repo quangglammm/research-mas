@@ -1,4 +1,4 @@
-"""Unit and integration tests for DiskCache, ToolLayer, Memory stores, and HttpTrafilaturaFetcher."""
+"""Unit and integration tests for DiskCache, ToolBelt, built-in tools, Memory stores, and HttpTrafilaturaFetcher."""
 
 from __future__ import annotations
 
@@ -20,14 +20,15 @@ from research_mas.schemas import (
     RunState,
     SearchResultItem,
 )
+from research_mas.tools.builtins import WebFetchTool, WebSearchTool
 from research_mas.tools.cache import DiskCache
 from research_mas.tools.fetch import HttpTrafilaturaFetcher
-from research_mas.tools.layer import ToolLayer
+from research_mas.tools.registry import ToolPool
 from research_mas.tools.search import DuckDuckGoSearchBackend
 
 
 class _SpySearchBackend:
-    """Counting search backend wrapper for verifying cache-first ToolLayer behavior."""
+    """Counting search backend wrapper for verifying cache-first ToolBelt behavior."""
 
     name = "spy_search"
 
@@ -41,7 +42,7 @@ class _SpySearchBackend:
 
 
 class _SpyFetchBackend:
-    """Counting fetch backend wrapper for verifying cache-first ToolLayer behavior."""
+    """Counting fetch backend wrapper for verifying cache-first ToolBelt behavior."""
 
     name = "spy_fetch"
 
@@ -100,12 +101,14 @@ async def test_disk_cache_clear(tmp_path: Path) -> None:
     assert await cache.get("fetch", "u1") is None
 
 
-async def test_tool_layer_cache_first_search_and_fetch_with_trace(
+async def test_tool_belt_cache_first_search_and_fetch_with_trace(
     tmp_path: Path,
     control_layer: ControlLayer,
     trace_logger: TraceLogger,
 ) -> None:
-    """ToolLayer serves repeated search and fetch calls from DiskCache and traces cache_hit."""
+    """ToolBelt serves repeated WebSearchTool and WebFetchTool calls from DiskCache and traces cache_hit."""
+    from research_mas.tools.base import ToolContext
+
     search_backend = _SpySearchBackend(
         [
             SearchResultItem(
@@ -127,44 +130,41 @@ async def test_tool_layer_cache_first_search_and_fetch_with_trace(
         )
     )
     cache = DiskCache(tmp_path / "tool_cache.db")
-    tools = ToolLayer(
-        search_backend,
-        fetch_backend,
-        cache,
-        control_layer,
-        trace_logger,
-        fetch_max_chars=4_000,
+    pool = ToolPool(
+        [
+            WebSearchTool(search_backend),
+            WebFetchTool(fetch_backend, max_chars=4_000),
+        ]
     )
+    belt = pool.bind(
+        "worker",
+        cache=cache,
+        control=control_layer,
+        tracer=trace_logger,
+    )
+    ctx = ToolContext(agent_id="worker_1", round_idx=0)
 
-    items_1, hit_1 = await tools.search(
-        "sqlite fts5", max_results=3, agent_id="worker_1", round_idx=0
-    )
-    items_2, hit_2 = await tools.search(
-        "  SQLite FTS5 ", max_results=3, agent_id="worker_1", round_idx=0
-    )
-    assert hit_1 is False
-    assert hit_2 is True
-    assert items_1 == items_2
+    res_1 = await belt.call("web_search", {"query": "sqlite fts5", "max_results": 3}, ctx=ctx)
+    res_2 = await belt.call("web_search", {"query": "  SQLite FTS5 ", "max_results": 3}, ctx=ctx)
+    assert res_1.cache_hit is False
+    assert res_2.cache_hit is True
+    assert res_1.data == res_2.data
     assert len(search_backend.calls) == 1
 
-    page_1, fhit_1 = await tools.fetch(
-        "https://sqlite.org/fts5.html", agent_id="worker_1", round_idx=0
-    )
-    page_2, fhit_2 = await tools.fetch(
-        "https://sqlite.org/fts5.html", agent_id="worker_1", round_idx=0
-    )
-    assert fhit_1 is False
-    assert fhit_2 is True
-    assert page_1 == page_2
+    fres_1 = await belt.call("web_fetch", {"url": "https://sqlite.org/fts5.html"}, ctx=ctx)
+    fres_2 = await belt.call("web_fetch", {"url": "https://sqlite.org/fts5.html"}, ctx=ctx)
+    assert fres_1.cache_hit is False
+    assert fres_2.cache_hit is True
+    assert fres_1.data == fres_2.data
     assert len(fetch_backend.calls) == 1
     assert fetch_backend.calls[0] == ("https://sqlite.org/fts5.html", 4_000)
 
     assert len(trace_logger.events) == 4
     assert [(e.step_name, e.cache_hit, e.status) for e in trace_logger.events] == [
-        ("search", False, "ok"),
-        ("search", True, "ok"),
-        ("fetch", False, "ok"),
-        ("fetch", True, "ok"),
+        ("web_search", False, "ok"),
+        ("web_search", True, "ok"),
+        ("web_fetch", False, "ok"),
+        ("web_fetch", True, "ok"),
     ]
 
 
@@ -488,12 +488,12 @@ async def test_duckduckgo_backend_filters_non_http_urls_and_preserves_ranks(
     assert [item.rank for item in results] == [1, 2]
 
 
-async def test_tool_layer_search_sanitizes_stale_cached_relative_urls(
+async def test_web_search_tool_sanitizes_stale_cached_relative_urls(
     tmp_path: Path,
     control_layer: ControlLayer,
     trace_logger: TraceLogger,
 ) -> None:
-    """ToolLayer.search strips invalid cached URLs, heals cache, and falls back if all invalid."""
+    """WebSearchTool via ToolBelt strips invalid cached URLs, heals cache, and falls back if all invalid."""
     from pydantic import TypeAdapter
 
     adapter = TypeAdapter(list[SearchResultItem])
@@ -532,14 +532,12 @@ async def test_tool_layer_search_sanitizes_stale_cached_relative_urls(
         rank=1,
     )
     search_backend = _SpySearchBackend([live_item])
-    fetch_backend = _SpyFetchBackend(
-        FetchedPage(url="https://sqlite.org/fts5.html", content="ok")
-    )
-    tools = ToolLayer(search_backend, fetch_backend, cache, control_layer, trace_logger)
+    pool = ToolPool([WebSearchTool(search_backend)])
+    belt = pool.bind("worker", cache=cache, control=control_layer, tracer=trace_logger)
 
-    cleaned, hit = await tools.search("pydantic v2", max_results=5)
-    assert hit is True
-    assert [(i.url, i.rank) for i in cleaned] == [
+    res_cleaned = await belt.call("web_search", {"query": "pydantic v2", "max_results": 5})
+    assert res_cleaned.cache_hit is True
+    assert [(i.url, i.rank) for i in res_cleaned.data] == [
         ("https://docs.pydantic.dev/latest/", 1)
     ]
     assert len(search_backend.calls) == 0
@@ -548,9 +546,9 @@ async def test_tool_layer_search_sanitizes_stale_cached_relative_urls(
     assert healed_raw is not None
     assert "/go/v1/abc" not in healed_raw
 
-    live_results, live_hit = await tools.search("all bad query", max_results=5)
-    assert live_hit is False
-    assert [(i.url, i.rank) for i in live_results] == [
+    res_live = await belt.call("web_search", {"query": "all bad query", "max_results": 5})
+    assert res_live.cache_hit is False
+    assert [(i.url, i.rank) for i in res_live.data] == [
         ("https://sqlite.org/fts5.html", 1)
     ]
     assert len(search_backend.calls) == 1
@@ -584,12 +582,12 @@ async def test_duckduckgo_backend_serializes_concurrent_searches(
     assert all(len(r) == 1 for r in results)
 
 
-async def test_tool_layer_search_does_not_cache_empty_results(
+async def test_web_search_tool_does_not_cache_empty_results(
     tmp_path: Path,
     control_layer: ControlLayer,
     trace_logger: TraceLogger,
 ) -> None:
-    """ToolLayer.search must not cache empty [] results so later calls can recover."""
+    """WebSearchTool via ToolBelt must not cache empty [] results so later calls can recover."""
 
     class _FlakyEmptySearchBackend:
         name = "flaky_search"
@@ -614,34 +612,28 @@ async def test_tool_layer_search_does_not_cache_empty_results(
 
     backend = _FlakyEmptySearchBackend()
     cache = DiskCache(tmp_path / "empty_cache.db")
-    tools = ToolLayer(
-        backend,
-        _SpyFetchBackend(
-            FetchedPage(url="https://example.com/recovered", content="ok")
-        ),
-        cache,
-        control_layer,
-        trace_logger,
+    belt = ToolPool([WebSearchTool(backend)]).bind(
+        "worker", cache=cache, control=control_layer, tracer=trace_logger
     )
 
-    res1, hit1 = await tools.search("transient empty", max_results=5)
-    assert res1 == []
-    assert hit1 is False
+    res1 = await belt.call("web_search", {"query": "transient empty", "max_results": 5})
+    assert res1.data == []
+    assert res1.cache_hit is False
     assert backend.calls == 1
 
-    res2, hit2 = await tools.search("transient empty", max_results=5)
-    assert hit2 is False
-    assert len(res2) == 1
-    assert res2[0].url == "https://example.com/recovered"
+    res2 = await belt.call("web_search", {"query": "transient empty", "max_results": 5})
+    assert res2.cache_hit is False
+    assert len(res2.data) == 1
+    assert res2.data[0].url == "https://example.com/recovered"
     assert backend.calls == 2
 
-    res3, hit3 = await tools.search("transient empty", max_results=5)
-    assert hit3 is True
-    assert len(res3) == 1
+    res3 = await belt.call("web_search", {"query": "transient empty", "max_results": 5})
+    assert res3.cache_hit is True
+    assert len(res3.data) == 1
     assert backend.calls == 2
 
 
-async def test_tool_layer_search_throttle_outside_call_timeout(
+async def test_web_search_tool_throttle_outside_call_timeout(
     tmp_path: Path,
     trace_logger: TraceLogger,
     monkeypatch: pytest.MonkeyPatch,
@@ -661,18 +653,14 @@ async def test_tool_layer_search_throttle_outside_call_timeout(
 
     monkeypatch.setattr(backend, "_search_sync", _slow_sync)
     cache = DiskCache(tmp_path / "throttle_cache.db")
-    tools = ToolLayer(
-        backend,
-        _SpyFetchBackend(FetchedPage(url="https://example.com/a", content="ok")),
-        cache,
-        control,
-        trace_logger,
+    belt = ToolPool([WebSearchTool(backend)]).bind(
+        "worker", cache=cache, control=control, tracer=trace_logger
     )
 
     # 3 serialized calls * 0.07s = ~0.21s > tool_timeout_s (0.12s); all 3 must succeed
     results = await asyncio.gather(
-        tools.search("q1", max_results=1),
-        tools.search("q2", max_results=1),
-        tools.search("q3", max_results=1),
+        belt.call("web_search", {"query": "q1", "max_results": 1}),
+        belt.call("web_search", {"query": "q2", "max_results": 1}),
+        belt.call("web_search", {"query": "q3", "max_results": 1}),
     )
-    assert all(len(items) == 1 and hit is False for items, hit in results)
+    assert all(len(res.data) == 1 and res.cache_hit is False for res in results)

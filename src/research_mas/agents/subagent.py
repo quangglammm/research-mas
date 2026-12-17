@@ -20,8 +20,6 @@ from research_mas.schemas import (
     SubagentFindings,
 )
 from research_mas.tools.base import ToolContext
-from research_mas.tools.builtins import WebFetchTool, WebSearchTool
-from research_mas.tools.layer import ToolLayer
 from research_mas.tools.registry import ToolAuthorizationError, ToolBelt
 
 
@@ -87,28 +85,12 @@ class SearchSubagent:
     def __init__(
         self,
         llm: LLMClient,
-        tools: ToolLayer | None,
+        tool_belt: ToolBelt,
         control: ControlLayer,
-        *,
-        tool_belt: ToolBelt | None = None,
     ) -> None:
         self.llm = llm
-        self.tools = tools
+        self.tool_belt = tool_belt
         self.control = control
-        if tool_belt is not None:
-            self.tool_belt = tool_belt
-        elif tools is not None:
-            self.tool_belt = ToolBelt(
-                "search_subagent",
-                {
-                    "web_search": WebSearchTool(tools),
-                    "web_fetch": WebFetchTool(tools),
-                },
-                control=control,
-                tracer=control.tracer,
-            )
-        else:
-            raise ValueError("SearchSubagent requires either `tool_belt` or `tools`.")
 
     @staticmethod
     def _resolve_search_query(action: AgentAction, brief: SubagentBrief) -> str:
