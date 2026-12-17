@@ -9,6 +9,8 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+from research_mas.schemas import HITLGateType
+
 
 class ModelEndpointConfig(BaseModel):
     """Configuration for a single OpenAI-compatible / vLLM model tier."""
@@ -143,12 +145,67 @@ def _role_endpoint_from_env(
     )
 
 
+class GuardrailConfig(BaseModel):
+    """Configuration for deterministic and optional LLM guardrails."""
+
+    enabled: bool = True
+    enable_pii_redaction: bool = True
+    enable_prompt_injection_guard: bool = True
+    enable_harmful_content_guard: bool = True
+    enable_ssrf_guard: bool = True
+    enable_memory_poison_guard: bool = True
+    enable_llm_classifier: bool = False
+    blocked_domains: list[str] = Field(default_factory=list)
+    injection_action: Literal["sanitize", "block", "escalate"] = "sanitize"
+    direct_injection_action: Literal["block", "escalate"] = "block"
+
+
+def _default_agent_tool_policies() -> dict[str, list[str]]:
+    return {
+        "single_agent": ["web_search", "web_fetch", "knowledge_search"],
+        "search_subagent": ["web_search", "web_fetch"],
+        "memory_subagent": ["knowledge_search"],
+        "classifier": [],
+        "synthesizer": [],
+        "citation": [],
+    }
+
+
+class ToolsConfig(BaseModel):
+    """Role-keyed tool assignment policies for least-privilege ToolBelts."""
+
+    agent_tool_policies: dict[str, list[str]] = Field(
+        default_factory=_default_agent_tool_policies
+    )
+
+
+class HITLConfig(BaseModel):
+    """Human-in-the-loop gate configuration (default OFF)."""
+
+    enabled: bool = False
+    mode: Literal["interactive", "checkpoint"] = "checkpoint"
+    gates: list[HITLGateType] = Field(
+        default_factory=lambda: [
+            "plan_approval",
+            "high_risk_tool",
+            "guardrail_escalation",
+        ]
+    )
+    budget_threshold_ratio: float = Field(default=0.75, ge=0.0, le=1.0)
+    min_citation_coverage: float = Field(default=0.5, ge=0.0, le=1.0)
+    on_timeout: Literal["abort", "auto_approve"] = "abort"
+    timeout_s: float | None = None
+
+
 class AppConfig(BaseModel):
     """Top-level application configuration."""
 
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     control: ControlConfig = Field(default_factory=ControlConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    guardrails: GuardrailConfig = Field(default_factory=GuardrailConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    hitl: HITLConfig = Field(default_factory=HITLConfig)
     use_mock: bool = False
 
     @classmethod
@@ -222,9 +279,44 @@ class AppConfig(BaseModel):
             else os.getenv("RESEARCH_MAS_USE_MOCK", "").lower() in ("1", "true", "yes")
         )
 
+        guardrails_enabled_env = os.getenv("RESEARCH_MAS_GUARDRAILS_ENABLED")
+        guardrails_llm_env = os.getenv("RESEARCH_MAS_GUARDRAILS_LLM_CLASSIFIER")
+        guardrails_cfg = GuardrailConfig(
+            enabled=(
+                guardrails_enabled_env.lower() in ("1", "true", "yes")
+                if guardrails_enabled_env is not None
+                else True
+            ),
+            enable_llm_classifier=(
+                guardrails_llm_env.lower() in ("1", "true", "yes")
+                if guardrails_llm_env is not None
+                else False
+            ),
+        )
+
+        hitl_enabled_env = os.getenv("RESEARCH_MAS_HITL_ENABLED", "")
+        hitl_mode_env = os.getenv("RESEARCH_MAS_HITL_MODE", "checkpoint")
+        if hitl_mode_env not in ("interactive", "checkpoint"):
+            hitl_mode_env = "checkpoint"
+        hitl_gates_env = os.getenv("RESEARCH_MAS_HITL_GATES")
+        hitl_kwargs: dict[str, object] = {
+            "enabled": hitl_enabled_env.lower() in ("1", "true", "yes"),
+            "mode": hitl_mode_env,
+        }
+        if hitl_gates_env is not None:
+            parsed_gates = [
+                g.strip() for g in hitl_gates_env.split(",") if g.strip()
+            ]
+            if parsed_gates:
+                hitl_kwargs["gates"] = parsed_gates
+        hitl_cfg = HITLConfig(**hitl_kwargs)  # type: ignore[arg-type]
+
         return cls(
             models=models,
             control=ControlConfig(**control_kwargs),
             storage=StorageConfig(data_dir=resolved_dir),
+            guardrails=guardrails_cfg,
+            tools=ToolsConfig(),
+            hitl=hitl_cfg,
             use_mock=resolved_mock,
         )

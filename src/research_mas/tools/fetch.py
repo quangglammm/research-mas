@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
+from collections.abc import Awaitable, Callable
 from html.parser import HTMLParser
 from typing import Protocol, runtime_checkable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import trafilatura
@@ -90,20 +92,37 @@ def _validate_http_url(url: str) -> None:
 
 
 class HttpTrafilaturaFetcher:
-    """Async HTTP fetcher with Trafilatura extraction and HTMLParser fallback."""
+    """Async HTTP fetcher with Trafilatura extraction, redirect validation, and HTMLParser fallback."""
 
     name = "http_trafilatura"
 
-    def __init__(self, timeout_s: float = 12.0, max_raw_bytes: int = 2_000_000) -> None:
+    def __init__(
+        self,
+        timeout_s: float = 12.0,
+        max_raw_bytes: int = 2_000_000,
+        *,
+        url_validator: Callable[[str], Awaitable[None] | None] | None = None,
+        max_redirects: int = 5,
+    ) -> None:
         self.timeout_s = timeout_s
         self.max_raw_bytes = max_raw_bytes
+        self.url_validator = url_validator
+        self.max_redirects = max_redirects
+
+    async def _validate_target(self, target_url: str) -> None:
+        _validate_http_url(target_url)
+        if self.url_validator is not None:
+            res = self.url_validator(target_url)
+            if inspect.isawaitable(res):
+                await res
 
     async def fetch(self, url: str, max_chars: int = 12_000) -> FetchedPage:
         """Fetch an HTTP(S) resource, extract readable text, and truncate cleanly."""
-        _validate_http_url(url)
+        current_url = url
+        await self._validate_target(current_url)
 
         async with httpx.AsyncClient(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=httpx.Timeout(
                 connect=5.0,
                 read=self.timeout_s,
@@ -120,24 +139,36 @@ class HttpTrafilaturaFetcher:
                 "Accept-Language": "en-US,en;q=0.9",
             },
         ) as client:
-            async with client.stream("GET", url) as response:
-                response.raise_for_status()
-                chunks: list[bytes] = []
-                bytes_read = 0
-                async for chunk in response.aiter_bytes():
-                    remaining = self.max_raw_bytes - bytes_read
-                    if remaining <= 0:
-                        break
-                    if len(chunk) > remaining:
-                        chunks.append(chunk[:remaining])
-                        bytes_read += remaining
-                        break
-                    chunks.append(chunk)
-                    bytes_read += len(chunk)
-                raw_bytes = b"".join(chunks)
-                encoding = response.encoding or "utf-8"
-                status_code = response.status_code
-                raw_content_type = response.headers.get("content-type", "text/html")
+            for hop in range(self.max_redirects + 1):
+                await self._validate_target(current_url)
+                async with client.stream("GET", current_url) as response:
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        if location:
+                            if hop >= self.max_redirects:
+                                raise ValueError(
+                                    f"Exceeded maximum redirects ({self.max_redirects}) for {url!r}"
+                                )
+                            current_url = urljoin(current_url, location)
+                            continue
+                    response.raise_for_status()
+                    chunks: list[bytes] = []
+                    bytes_read = 0
+                    async for chunk in response.aiter_bytes():
+                        remaining = self.max_raw_bytes - bytes_read
+                        if remaining <= 0:
+                            break
+                        if len(chunk) > remaining:
+                            chunks.append(chunk[:remaining])
+                            bytes_read += remaining
+                            break
+                        chunks.append(chunk)
+                        bytes_read += len(chunk)
+                    raw_bytes = b"".join(chunks)
+                    encoding = response.encoding or "utf-8"
+                    status_code = response.status_code
+                    raw_content_type = response.headers.get("content-type", "text/html")
+                    break
 
         content_type = raw_content_type.split(";")[0].strip().lower() or "text/html"
         raw_text = raw_bytes.decode(encoding, errors="replace")
@@ -166,8 +197,8 @@ class HttpTrafilaturaFetcher:
 
         content, truncated = _truncate_content(extracted, max_chars)
         return FetchedPage(
-            url=url,
-            title=title or url,
+            url=current_url,
+            title=title or current_url,
             content=content,
             status_code=status_code,
             content_type=content_type,

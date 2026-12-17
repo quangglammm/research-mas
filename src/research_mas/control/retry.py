@@ -9,7 +9,13 @@ from typing import TypeVar
 
 T = TypeVar("T")
 _NEVER_RETRY_NAMES = frozenset(
-    {"LLMParseError", "KillSwitchError", "BudgetExceededError"}
+    {
+        "LLMParseError",
+        "KillSwitchError",
+        "BudgetExceededError",
+        "GuardrailViolationError",
+        "HumanInterruptError",
+    }
 )
 
 

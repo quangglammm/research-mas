@@ -103,7 +103,7 @@ class TraceLogger:
             comp["latency_ms"] = round(float(comp["latency_ms"]) + event.latency_ms, 3)
 
             if (
-                event.status in ("error", "killed", "budget_exceeded")
+                event.status in ("error", "killed", "budget_exceeded", "blocked")
                 or event.error_type is not None
             ):
                 comp["errors"] = int(comp["errors"]) + 1

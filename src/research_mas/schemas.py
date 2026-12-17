@@ -11,12 +11,24 @@ from pydantic import BaseModel, Field
 
 QueryComplexity = Literal["simple", "compare", "complex"]
 ExecutionMode = Literal["single", "pipeline", "agentic"]
+ToolRiskLevel = Literal["read_only", "network", "write", "high_risk"]
+HITLGateType = Literal[
+    "plan_approval",
+    "round_escalation",
+    "budget_threshold",
+    "high_risk_tool",
+    "guardrail_escalation",
+    "low_citation",
+]
+HITLDecisionType = Literal["approve", "reject", "modify", "synthesize_now"]
 RunStage = Literal[
     "init",
     "classified",
     "researching",
     "synthesized",
     "cited",
+    "awaiting_human",
+    "blocked",
     "completed",
     "failed",
     "killed",
@@ -121,6 +133,7 @@ class SubagentBrief(BaseModel):
     focus_questions: list[str] = Field(default_factory=list)
     suggested_queries: list[str] = Field(default_factory=list)
     max_steps: int = Field(default=4, ge=1, le=12)
+    allowed_tools: list[str] | None = None
 
 
 class SubagentFindings(BaseModel):
@@ -159,10 +172,12 @@ class AgentAction(BaseModel):
     """ReAct step output for SearchSubagent and SingleAgentArm."""
 
     thought: str
-    action: Literal["search", "fetch", "finish"]
+    action: Literal["search", "fetch", "tool", "finish"]
     query: str | None = None
     url: str | None = None
     max_results: int = Field(default=5, ge=1, le=15)
+    tool_name: str | None = None
+    tool_args: dict[str, Any] = Field(default_factory=dict)
     summary: str | None = None
     claims: list[ExtractedClaim] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
@@ -244,8 +259,43 @@ class FinalReport(BaseModel):
     sources: list[SourceDocument] = Field(default_factory=list)
     usage: TokenUsage = Field(default_factory=TokenUsage)
     latency_ms: float = Field(default=0.0, ge=0.0)
-    status: Literal["completed", "partial_budget", "killed", "failed"] = "completed"
+    status: Literal[
+        "completed",
+        "partial_budget",
+        "killed",
+        "failed",
+        "blocked",
+        "awaiting_human",
+    ] = "completed"
     error: str | None = None
+
+
+class InterruptRequest(BaseModel):
+    """Human-in-the-loop review request raised at a configured HITL gate."""
+
+    interrupt_id: str = Field(default_factory=lambda: new_id("hitl"))
+    gate: HITLGateType
+    stage: str
+    summary: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class InterruptResponse(BaseModel):
+    """Human reviewer decision and optional guidance for an InterruptRequest."""
+
+    interrupt_id: str
+    decision: HITLDecisionType
+    feedback: str = ""
+    modifications: dict[str, Any] = Field(default_factory=dict)
+    responded_at: str = Field(default_factory=utc_now_iso)
+
+
+class HITLRecord(BaseModel):
+    """Paired HITL request and resolved human response stored in RunState."""
+
+    request: InterruptRequest
+    response: InterruptResponse
 
 
 class RunState(BaseModel):
@@ -265,6 +315,9 @@ class RunState(BaseModel):
     report: FinalReport | None = None
     usage: TokenUsage = Field(default_factory=TokenUsage)
     subagents_spawned: int = Field(default=0, ge=0)
+    pending_interrupt: InterruptRequest | None = None
+    hitl_history: list[HITLRecord] = Field(default_factory=list)
+    human_feedback: list[str] = Field(default_factory=list)
     started_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     error: str | None = None
@@ -286,7 +339,16 @@ class TraceEvent(BaseModel):
     total_tokens: int = Field(default=0, ge=0)
     cost_usd: float = Field(default=0.0, ge=0.0)
     latency_ms: float = Field(default=0.0, ge=0.0)
-    status: Literal["ok", "error", "skipped", "killed", "budget_exceeded"] = "ok"
+    status: Literal[
+        "ok",
+        "error",
+        "skipped",
+        "killed",
+        "budget_exceeded",
+        "blocked",
+        "sanitized",
+        "awaiting_human",
+    ] = "ok"
     cache_hit: bool | None = None
     error_type: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -320,6 +382,7 @@ class FailureCategory(str, Enum):
     HALLUCINATED_CITATION = "hallucinated_citation"
     LOW_QUALITY_SYNTHESIS = "low_quality_synthesis"
     KILLED = "killed"
+    GUARDRAIL_BLOCKED = "guardrail_blocked"
 
 
 class FailureRecord(BaseModel):

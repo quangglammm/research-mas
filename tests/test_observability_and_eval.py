@@ -295,6 +295,21 @@ def test_failure_classifier_all_taxonomy_categories() -> None:
             ),
             FailureCategory.LOW_QUALITY_SYNTHESIS,
         ),
+        (
+            _make_report(status="blocked"),
+            [
+                TraceEvent(
+                    run_id="run_eval_01",
+                    component="middleware",
+                    step_name="before_run:harmful_content",
+                    status="blocked",
+                    error_type="GuardrailViolationError",
+                )
+            ],
+            None,
+            None,
+            FailureCategory.GUARDRAIL_BLOCKED,
+        ),
     ]
 
     for report, events, expected_mode, judge_score, expected_cat in cases:

@@ -5,9 +5,11 @@ from __future__ import annotations
 from research_mas.control.budget import BudgetExceededError
 from research_mas.control.controller import ControlLayer
 from research_mas.control.kill_switch import KillSwitchError
+from research_mas.hitl.manager import HumanInterruptError
 from research_mas.llm.client import LLMClient
 from research_mas.llm.prompts import build_single_agent_messages
 from research_mas.memory.checkpoint import CheckpointStore
+from research_mas.middleware.base import GuardrailViolationError
 from research_mas.schemas import (
     AgentAction,
     ExtractedClaim,
@@ -16,7 +18,10 @@ from research_mas.schemas import (
     SubagentFindings,
     merge_sources,
 )
+from research_mas.tools.base import ToolContext
+from research_mas.tools.builtins import WebFetchTool, WebSearchTool
 from research_mas.tools.layer import ToolLayer
+from research_mas.tools.registry import ToolAuthorizationError, ToolBelt
 
 
 def _format_sources_summary(
@@ -37,19 +42,35 @@ def _format_sources_summary(
 
 
 class SingleAgentArm:
-    """Baseline single-agent ReAct loop calling search and fetch tools directly."""
+    """Baseline single-agent ReAct loop dispatching through a scoped ToolBelt."""
 
     def __init__(
         self,
         llm: LLMClient,
-        tools: ToolLayer,
+        tools: ToolLayer | None,
         control: ControlLayer,
         checkpoints: CheckpointStore,
+        *,
+        tool_belt: ToolBelt | None = None,
     ) -> None:
         self.llm = llm
         self.tools = tools
         self.control = control
         self.checkpoints = checkpoints
+        if tool_belt is not None:
+            self.tool_belt = tool_belt
+        elif tools is not None:
+            self.tool_belt = ToolBelt(
+                "single_agent",
+                {
+                    "web_search": WebSearchTool(tools),
+                    "web_fetch": WebFetchTool(tools),
+                },
+                control=control,
+                tracer=control.tracer,
+            )
+        else:
+            raise ValueError("SingleAgentArm requires either `tool_belt` or `tools`.")
 
     async def run(self, state: RunState) -> list[SubagentFindings]:
         """Execute bounded single-agent ReAct research and checkpoint findings."""
@@ -64,6 +85,8 @@ class SingleAgentArm:
         last_claims: list[ExtractedClaim] = []
         last_open_questions: list[str] = []
         findings: SubagentFindings | None = None
+        tools_desc = self.tool_belt.prompt_descriptions()
+        ctx = ToolContext(agent_id="single_agent", run_id=state.run_id)
 
         try:
             for step_idx in range(max_steps):
@@ -73,6 +96,8 @@ class SingleAgentArm:
                     sources_summary=_format_sources_summary(state.sources),
                     step_idx=step_idx,
                     max_steps=max_steps,
+                    tools_description=tools_desc,
+                    human_feedback=state.human_feedback,
                 )
                 action = await self.control.call_llm_structured(
                     self.llm,
@@ -89,11 +114,7 @@ class SingleAgentArm:
                 if action.open_questions:
                     last_open_questions = list(action.open_questions)
 
-                if action.action == "search":
-                    await self._handle_search(state, action, history_steps)
-                elif action.action == "fetch":
-                    await self._handle_fetch(state, action, history_steps)
-                elif action.action == "finish":
+                if action.action == "finish":
                     summary = (action.summary or "").strip() or (
                         f"Completed research for: {state.query}"
                     )
@@ -108,6 +129,8 @@ class SingleAgentArm:
                     )
                     break
 
+                await self._handle_tool_action(state, action, history_steps, ctx)
+
             if findings is None:
                 findings = SubagentFindings(
                     brief_id="single_agent",
@@ -121,7 +144,7 @@ class SingleAgentArm:
                     open_questions=last_open_questions,
                     status="partial",
                 )
-        except KillSwitchError:
+        except (KillSwitchError, HumanInterruptError):
             raise
         except BudgetExceededError as exc:
             findings = SubagentFindings(
@@ -143,78 +166,52 @@ class SingleAgentArm:
         self.checkpoints.save(state)
         return [findings]
 
-    async def _handle_search(
+    async def _handle_tool_action(
         self,
         state: RunState,
         action: AgentAction,
         history_steps: list[str],
+        ctx: ToolContext,
     ) -> None:
-        search_query = (action.query or "").strip() or state.query
+        tool_name: str | None = None
+        raw_args: dict[str, object] = {}
+        if action.action == "search":
+            tool_name = "web_search"
+            raw_args = {
+                "query": (action.query or "").strip() or state.query,
+                "max_results": action.max_results,
+            }
+        elif action.action == "fetch":
+            target_url = (action.url or "").strip()
+            if not target_url:
+                history_steps.append("[fetch] skipped: no URL provided")
+                return
+            tool_name = "web_fetch"
+            raw_args = {"url": target_url}
+        elif action.action == "tool":
+            tool_name = (action.tool_name or "").strip()
+            raw_args = dict(action.tool_args)
+
+        if not tool_name:
+            history_steps.append("[tool] skipped: no tool_name provided")
+            return
+
         try:
-            results, _ = await self.tools.search(
-                search_query,
-                max_results=action.max_results,
-                agent_id="single_agent",
+            result = await self.tool_belt.call(
+                tool_name,
+                raw_args,
+                ctx=ctx,
+                state=state,
             )
-        except (KillSwitchError, BudgetExceededError):
+        except (KillSwitchError, BudgetExceededError, HumanInterruptError):
             raise
+        except (ToolAuthorizationError, GuardrailViolationError) as exc:
+            history_steps.append(f"[{tool_name}] blocked: {exc}")
+            return
         except Exception as exc:
-            history_steps.append(f"[search] query={search_query!r} -> error: {exc}")
+            history_steps.append(f"[{tool_name}] -> error: {exc}")
             return
 
-        new_docs = [
-            SourceDocument(
-                source_id="",
-                url=item.url,
-                title=item.title or item.url,
-                snippet=item.snippet,
-                retrieved_by="single_agent",
-            )
-            for item in results
-            if item.url
-        ]
-        if new_docs:
-            state.sources = merge_sources(state.sources, new_docs)
-        url_preview = ", ".join(item.url for item in results[:5] if item.url) or "none"
-        history_steps.append(
-            f"[search] query={search_query!r} -> {len(results)} result(s): {url_preview}"
-        )
-
-    async def _handle_fetch(
-        self,
-        state: RunState,
-        action: AgentAction,
-        history_steps: list[str],
-    ) -> None:
-        target_url = (action.url or "").strip()
-        if not target_url:
-            history_steps.append("[fetch] skipped: no URL provided")
-            return
-        try:
-            page, _ = await self.tools.fetch(
-                target_url,
-                agent_id="single_agent",
-            )
-        except (KillSwitchError, BudgetExceededError):
-            raise
-        except Exception as exc:
-            history_steps.append(f"[fetch] url={target_url!r} -> error: {exc}")
-            return
-
-        if page.url:
-            state.sources = merge_sources(
-                state.sources,
-                [
-                    SourceDocument(
-                        source_id="",
-                        url=page.url,
-                        title=page.title or page.url,
-                        extracted_text=page.content,
-                        retrieved_by="single_agent",
-                    )
-                ],
-            )
-        history_steps.append(
-            f"[fetch] url={page.url!r} status={page.status_code} "
-            f"title={page.title!r} chars={len(page.content)}"
-        )
+        if result.sources:
+            state.sources = merge_sources(state.sources, result.sources)
+        history_steps.append(result.observation)

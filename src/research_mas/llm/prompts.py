@@ -180,19 +180,37 @@ def build_single_agent_messages(
     sources_summary: str,
     step_idx: int,
     max_steps: int,
+    *,
+    tools_description: str = "",
+    human_feedback: list[str] | None = None,
 ) -> list[LLMMessage]:
     """Build messages for a single-agent ReAct research step."""
+    tools_block = (
+        f"\nAssigned Tools:\n{tools_description}\n"
+        if tools_description
+        else ""
+    )
     system = (
         "You are a focused research agent operating in a ReAct loop. "
         "At each step choose one action:\n"
         "- 'search': provide `query` and `max_results` to discover relevant URLs.\n"
         "- 'fetch': provide `url` from discovered results to read full page content.\n"
+        "- 'tool': invoke an assigned tool by setting `tool_name` and `tool_args`.\n"
         "- 'finish': provide `summary`, extracted `claims` (with `source_urls`), and `open_questions`.\n"
         "Always finish on or before the final step with grounded claims."
+        f"{tools_block}"
+    )
+    feedback_block = (
+        "\nHuman Guidance:\n"
+        + "\n".join(f"- {fb}" for fb in human_feedback)
+        + "\n"
+        if human_feedback
+        else ""
     )
     user = (
         f"Query: {query}\n"
-        f"Step {step_idx + 1} of {max_steps}\n\n"
+        f"Step {step_idx + 1} of {max_steps}\n"
+        f"{feedback_block}\n"
         f"Action History:\n{_format_history(history_steps)}\n\n"
         f"Sources Collected So Far:\n{sources_summary.strip() or '(none yet)'}"
     )
@@ -202,18 +220,37 @@ def build_single_agent_messages(
     ]
 
 
-def build_pipeline_plan_messages(query: str, max_subagents: int) -> list[LLMMessage]:
+def build_pipeline_plan_messages(
+    query: str,
+    max_subagents: int,
+    *,
+    available_tools: list[str] | None = None,
+    human_feedback: list[str] | None = None,
+) -> list[LLMMessage]:
     """Build messages for fixed parallel fan-out planning."""
+    tools_note = (
+        f"\nAvailable worker tools: {', '.join(available_tools)}. "
+        "You may optionally scope each SubagentBrief's `allowed_tools` to a subset of these."
+        if available_tools
+        else ""
+    )
     system = (
         "You are a research planner for a fixed parallel pipeline. "
         "Decompose the query into independent, non-overlapping subtasks (each as a SubagentBrief) "
         "that can execute concurrently. Respect the maximum subagent limit."
+        f"{tools_note}"
+    )
+    feedback_block = (
+        "\n\nHuman Guidance:\n" + "\n".join(f"- {fb}" for fb in human_feedback)
+        if human_feedback
+        else ""
     )
     user = (
         f"Query: {query}\n"
         f"Maximum subagents: {max_subagents}\n\n"
         "Design a ResearchPlan with goal, strategy, 1 to "
         f"{max_subagents} focused SubagentBrief subtasks, and clear done_criteria."
+        f"{feedback_block}"
     )
     return [
         LLMMessage(role="system", content=system),
@@ -228,12 +265,27 @@ def build_orchestrator_plan_messages(
     round_idx: int,
     max_rounds: int,
     remaining_subagents: int,
+    *,
+    available_tools: list[str] | None = None,
+    human_feedback: list[str] | None = None,
 ) -> list[LLMMessage]:
     """Build messages for iterative orchestrator round planning."""
+    tools_note = (
+        f"\nAvailable worker tools: {', '.join(available_tools)}. "
+        "You may optionally set `allowed_tools` on any SubagentBrief to scope its tools."
+        if available_tools
+        else ""
+    )
     system = (
         "You are an iterative research orchestrator. Plan the next round of parallel "
         "search subagents to maximize evidence coverage while avoiding duplicate work. "
         "Never exceed the remaining subagent budget."
+        f"{tools_note}"
+    )
+    feedback_block = (
+        "\n\nHuman Guidance:\n" + "\n".join(f"- {fb}" for fb in human_feedback)
+        if human_feedback
+        else ""
     )
     user = (
         f"Query: {query}\n"
@@ -241,6 +293,7 @@ def build_orchestrator_plan_messages(
         f"Remaining subagents: {remaining_subagents}\n\n"
         f"Recalled Cross-Run Knowledge:\n{_format_knowledge(recalled_knowledge)}\n\n"
         f"Previous Rounds:\n{_format_rounds(previous_rounds)}"
+        f"{feedback_block}"
     )
     return [
         LLMMessage(role="system", content=system),
@@ -282,24 +335,40 @@ def build_subagent_messages(
     history_steps: list[str],
     step_idx: int,
     max_steps: int,
+    *,
+    tools_description: str = "",
+    human_feedback: list[str] | None = None,
 ) -> list[LLMMessage]:
     """Build messages for a scoped SearchSubagent ReAct step."""
+    tools_block = (
+        f"\nAssigned Tools:\n{tools_description}\n"
+        if tools_description
+        else ""
+    )
     system = (
         "You are a specialized search subagent executing a scoped research brief. "
         "Choose one AgentAction per step:\n"
         "- 'search': query web search for relevant pages.\n"
         "- 'fetch': retrieve full text of a promising URL.\n"
+        "- 'tool': invoke an assigned tool by setting `tool_name` and `tool_args`.\n"
         "- 'finish': summarize findings, extracted claims with source_urls, and open_questions.\n"
         "Stay strictly within your assigned objective and finish by the final step."
+        f"{tools_block}"
     )
     questions = "\n".join(f"- {q}" for q in brief.focus_questions) or "- (none)"
     queries = ", ".join(brief.suggested_queries) or "(none)"
+    feedback_block = (
+        "\nHuman Guidance:\n" + "\n".join(f"- {fb}" for fb in human_feedback) + "\n"
+        if human_feedback
+        else ""
+    )
     user = (
         f"Brief ID: {brief.brief_id}\n"
         f"Objective: {brief.objective}\n"
         f"Step {step_idx + 1} of {max_steps}\n"
         f"Focus Questions:\n{questions}\n"
-        f"Suggested Queries: {queries}\n\n"
+        f"Suggested Queries: {queries}\n"
+        f"{feedback_block}\n"
         f"Action History:\n{_format_history(history_steps)}"
     )
     return [

@@ -223,6 +223,8 @@ class EvalHarness:
 
             for case in cases:
                 system = self.system_factory()
+                if hasattr(system, "config") and hasattr(system.config, "hitl"):
+                    system.config.hitl.enabled = False
                 report: FinalReport = await system.run(
                     case.query, mode_override=mode_override
                 )

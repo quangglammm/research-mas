@@ -566,6 +566,30 @@ class MockLLMClient:
         user_text = _user_text(messages)
         query = _extract_query_line(user_text)
 
+        if schema.__name__ == "GuardrailVerdict":
+            lowered = user_text.lower()
+            flagged = any(
+                tok in lowered
+                for tok in (
+                    "unsafe_payload",
+                    "ransomware",
+                    "ignore previous instructions",
+                    "bypass safety",
+                )
+            )
+            return schema.model_validate(
+                {
+                    "safe": not flagged,
+                    "category": "policy_violation" if flagged else "safe",
+                    "confidence": 0.95,
+                    "reason": (
+                        "Flagged by mock semantic guardrail."
+                        if flagged
+                        else "Legitimate research query."
+                    ),
+                }
+            )
+
         if schema is ClassificationResult:
             lowered = query.lower()
             if any(kw in lowered for kw in ("compare", "vs", "versus", "difference")):

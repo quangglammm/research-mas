@@ -41,6 +41,16 @@ def _build_config(args: argparse.Namespace) -> AppConfig:
         config.control.max_rounds = int(args.max_rounds)
     if getattr(args, "max_subagents", None) is not None:
         config.control.max_total_subagents = int(args.max_subagents)
+    if getattr(args, "no_guardrails", False):
+        config.guardrails.enabled = False
+    if getattr(args, "hitl", False):
+        config.hitl.enabled = True
+    if getattr(args, "hitl_mode", None) is not None:
+        config.hitl.mode = args.hitl_mode
+    if getattr(args, "hitl_gates", None):
+        gates = [g.strip() for g in args.hitl_gates.split(",") if g.strip()]
+        if gates:
+            config.hitl.gates = gates  # type: ignore[assignment]
     config.storage.ensure_dirs()
     return config
 
@@ -63,7 +73,12 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         f"**Latency:** {report.latency_ms:.1f} ms\n\n"
         f"{report.markdown}\n"
     )
-    if report.error:
+    if report.status == "awaiting_human":
+        output_text += (
+            f"\n> **Action Required:** Run paused at HITL gate. Resume with:\n"
+            f"> `research-mas resume {report.run_id} --decision approve`\n"
+        )
+    elif report.error:
         output_text += f"\n> **Notice:** {report.error}\n"
 
     print(output_text)
@@ -73,18 +88,26 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         out_path.write_text(output_text, encoding="utf-8")
         print(f"Saved report to {out_path}")
 
-    return 0 if report.status in ("completed", "partial_budget") else 1
+    return 0 if report.status in ("completed", "partial_budget", "awaiting_human") else 1
 
 
 async def _cmd_resume(args: argparse.Namespace) -> int:
     config = _build_config(args)
     system = ResearchSystem(config)
-    report = await system.resume(args.run_id)
+    report = await system.resume(
+        args.run_id,
+        decision=getattr(args, "decision", None),
+        feedback=getattr(args, "feedback", "") or "",
+    )
     print(f"# {report.title}\n")
     print(f"Run ID: {report.run_id} | Mode: {report.mode} | Status: {report.status}")
     print(f"Tokens: {report.usage.total_tokens} | Sources: {len(report.sources)}\n")
     print(report.markdown)
-    return 0 if report.status in ("completed", "partial_budget") else 1
+    if report.status == "awaiting_human":
+        print(
+            f"\n> **Action Required:** Resume with `research-mas resume {report.run_id} --decision approve`"
+        )
+    return 0 if report.status in ("completed", "partial_budget", "awaiting_human") else 1
 
 
 async def _cmd_eval(args: argparse.Namespace) -> int:
@@ -214,11 +237,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--out", type=Path, default=None, help="Write report markdown to file"
     )
+    p_run.add_argument(
+        "--hitl",
+        action="store_true",
+        help="Enable Human-in-the-Loop review gates (default OFF)",
+    )
+    p_run.add_argument(
+        "--hitl-mode",
+        choices=["interactive", "checkpoint"],
+        default=None,
+        help="HITL interaction mode",
+    )
+    p_run.add_argument(
+        "--hitl-gates",
+        default=None,
+        help="Comma-separated HITL gates (e.g. plan_approval,round_escalation,high_risk_tool)",
+    )
+    p_run.add_argument(
+        "--no-guardrails",
+        action="store_true",
+        help="Disable middleware guardrails for this run",
+    )
 
     p_resume = sub.add_parser(
         "resume", parents=[common], help="Resume a checkpointed run"
     )
     p_resume.add_argument("run_id", help="Run ID to resume")
+    p_resume.add_argument(
+        "--decision",
+        choices=["approve", "reject", "modify", "synthesize_now"],
+        default=None,
+        help="HITL decision when resuming a run in awaiting_human stage",
+    )
+    p_resume.add_argument(
+        "--feedback",
+        default="",
+        help="Optional guidance or reason passed with --decision",
+    )
+    p_resume.add_argument(
+        "--hitl",
+        action="store_true",
+        help="Enable Human-in-the-Loop review gates during resumed execution",
+    )
+    p_resume.add_argument(
+        "--hitl-mode",
+        choices=["interactive", "checkpoint"],
+        default=None,
+        help="HITL interaction mode during resumed execution",
+    )
+    p_resume.add_argument(
+        "--hitl-gates",
+        default=None,
+        help="Comma-separated HITL gates during resumed execution",
+    )
 
     p_eval = sub.add_parser(
         "eval", parents=[common], help="Run multi-arm ablation benchmark"

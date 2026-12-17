@@ -17,15 +17,30 @@ from research_mas.control.budget import BudgetExceededError
 from research_mas.control.controller import ControlLayer
 from research_mas.control.kill_switch import KillSwitch, KillSwitchError
 from research_mas.eval.judge import LLMJudge
+from research_mas.hitl.manager import (
+    HITLManager,
+    HumanInterruptError,
+    HumanReviewHandler,
+)
 from research_mas.llm.client import LangChainOpenAIClient, LLMClient, MockLLMClient
 from research_mas.memory.checkpoint import CheckpointStore
 from research_mas.memory.knowledge_store import KnowledgeStore
+from research_mas.middleware import (
+    GuardrailViolationError,
+    MiddlewarePipeline,
+    SSRFAndDomainGuardMiddleware,
+    build_default_middleware_pipeline,
+    redact_pii,
+)
 from research_mas.observability.tracer import TraceLogger
 from research_mas.schemas import (
     AnswerDraft,
     CitationItem,
     ExecutionMode,
     FinalReport,
+    HITLDecisionType,
+    HITLRecord,
+    InterruptResponse,
     KnowledgeEntry,
     ResearchRequest,
     RunState,
@@ -33,9 +48,15 @@ from research_mas.schemas import (
     SubagentFindings,
     new_id,
 )
+from research_mas.tools.builtins import (
+    KnowledgeSearchTool,
+    WebFetchTool,
+    WebSearchTool,
+)
 from research_mas.tools.cache import DiskCache
 from research_mas.tools.fetch import FetchBackend, HttpTrafilaturaFetcher, MockFetcher
 from research_mas.tools.layer import ToolLayer
+from research_mas.tools.registry import ToolPool
 from research_mas.tools.search import (
     DuckDuckGoSearchBackend,
     MockSearchBackend,
@@ -174,6 +195,9 @@ class ResearchSystem:
         llm: LLMClient | None = None,
         search_backend: SearchBackend | None = None,
         fetch_backend: FetchBackend | None = None,
+        tool_pool: ToolPool | None = None,
+        middleware: MiddlewarePipeline | None = None,
+        hitl_handler: HumanReviewHandler | None = None,
     ) -> None:
         self.config = config or AppConfig.from_env()
         self.config.storage.ensure_dirs()
@@ -189,13 +213,36 @@ class ResearchSystem:
         self.search_backend: SearchBackend = search_backend or (
             MockSearchBackend() if self.config.use_mock else DuckDuckGoSearchBackend()
         )
-        self.fetch_backend: FetchBackend = fetch_backend or (
-            MockFetcher()
-            if self.config.use_mock
-            else HttpTrafilaturaFetcher(
-                timeout_s=min(12.0, self.config.control.tool_timeout_s)
+        if fetch_backend is not None:
+            self.fetch_backend: FetchBackend = fetch_backend
+        elif self.config.use_mock:
+            self.fetch_backend = MockFetcher()
+        else:
+            url_validator = None
+            if (
+                self.config.guardrails.enabled
+                and self.config.guardrails.enable_ssrf_guard
+            ):
+                ssrf_guard = SSRFAndDomainGuardMiddleware(
+                    blocked_domains=self.config.guardrails.blocked_domains,
+                    allow_mock_local=self.config.use_mock,
+                )
+
+                async def _validate_redirect_url(target_url: str) -> None:
+                    reason = await ssrf_guard.validate_url(target_url)
+                    if reason is not None:
+                        raise GuardrailViolationError(
+                            reason,
+                            rule="ssrf_or_blocked_domain",
+                            stage="http_redirect",
+                        )
+
+                url_validator = _validate_redirect_url
+
+            self.fetch_backend = HttpTrafilaturaFetcher(
+                timeout_s=min(12.0, self.config.control.tool_timeout_s),
+                url_validator=url_validator,
             )
-        )
 
         self.cache = DiskCache(
             self.config.storage.cache_db_path,
@@ -203,6 +250,9 @@ class ResearchSystem:
         )
         self.checkpoints = CheckpointStore(self.config.storage.checkpoints_dir)
         self.knowledge_store = KnowledgeStore(self.config.storage.knowledge_db_path)
+        self.tool_pool = tool_pool
+        self.middleware = middleware
+        self.hitl_handler = hitl_handler
 
     def build_judge(self, run_id: str | None = None) -> LLMJudge:
         """Create an LLMJudge instance wired to a fresh ControlLayer and TraceLogger."""
@@ -227,6 +277,24 @@ class ResearchSystem:
                 subagents_spawned=state.subagents_spawned,
             )
 
+        hitl = HITLManager(
+            self.config.hitl,
+            handler=self.hitl_handler,
+            control=control,
+            tracer=tracer,
+        )
+        if self.middleware is not None:
+            middleware = self.middleware.with_runtime(tracer=tracer, hitl=hitl)
+        else:
+            middleware = build_default_middleware_pipeline(
+                self.config,
+                tracer=tracer,
+                hitl=hitl,
+                llm=self.llm,
+                control=control,
+            )
+        control.middleware = middleware
+
         tools = ToolLayer(
             self.search_backend,
             self.fetch_backend,
@@ -235,11 +303,63 @@ class ResearchSystem:
             tracer,
             fetch_max_chars=self.config.storage.fetch_max_chars,
         )
+
+        pool = ToolPool()
+        if self.tool_pool is not None:
+            for custom_tool in self.tool_pool.list_tools():
+                pool.register(custom_tool)
+        for builtin_tool in (
+            WebSearchTool(tools),
+            WebFetchTool(tools),
+            KnowledgeSearchTool(self.knowledge_store, control),
+        ):
+            if not pool.has(builtin_tool.name):
+                pool.register(builtin_tool)
+
+        policies = self.config.tools.agent_tool_policies
+        single_policy = [
+            name
+            for name in policies.get(
+                "single_agent", ["web_search", "web_fetch", "knowledge_search"]
+            )
+            if pool.has(name)
+        ]
+        subagent_policy = [
+            name
+            for name in policies.get("search_subagent", ["web_search", "web_fetch"])
+            if pool.has(name)
+        ]
+        single_belt = pool.bind(
+            "single_agent",
+            single_policy,
+            control=control,
+            tracer=tracer,
+            middleware=middleware,
+            hitl=hitl,
+        )
+        subagent_belt = pool.bind(
+            "search_subagent",
+            subagent_policy,
+            control=control,
+            tracer=tracer,
+            middleware=middleware,
+            hitl=hitl,
+        )
+
         classifier = QueryClassifier(self.llm, control, tracer)
-        subagent = SearchSubagent(self.llm, tools, control)
-        single_arm = SingleAgentArm(self.llm, tools, control, self.checkpoints)
+        subagent = SearchSubagent(
+            self.llm, tools, control, tool_belt=subagent_belt
+        )
+        single_arm = SingleAgentArm(
+            self.llm, tools, control, self.checkpoints, tool_belt=single_belt
+        )
         pipeline_arm = FixedFanOutPipelineArm(
-            self.llm, subagent, control, self.checkpoints
+            self.llm,
+            subagent,
+            control,
+            self.checkpoints,
+            hitl=hitl,
+            available_worker_tools=subagent_belt.allowed_names(),
         )
         orchestrator_arm = OrchestratorArm(
             self.llm,
@@ -247,6 +367,8 @@ class ResearchSystem:
             control,
             self.checkpoints,
             self.knowledge_store,
+            hitl=hitl,
+            available_worker_tools=subagent_belt.allowed_names(),
         )
         synthesizer = AnswerSynthesizer(self.llm, control)
         citation_agent = CitationAgent(self.llm, control)
@@ -254,6 +376,9 @@ class ResearchSystem:
         return {
             "tracer": tracer,
             "control": control,
+            "hitl": hitl,
+            "middleware": middleware,
+            "tool_pool": pool,
             "tools": tools,
             "classifier": classifier,
             "single_arm": single_arm,
@@ -281,14 +406,62 @@ class ResearchSystem:
             query=req.query,
             mode_override=req.mode_override,
         )
-        self.checkpoints.save(state)
         return await self._execute_state(state)
 
-    async def resume(self, run_id: str) -> FinalReport:
+    async def resume(
+        self,
+        run_id: str,
+        *,
+        decision: HITLDecisionType | None = None,
+        feedback: str = "",
+        modifications: dict[str, Any] | None = None,
+    ) -> FinalReport:
         """Load a saved checkpoint by run_id and resume execution from the last stage."""
         state = self.checkpoints.load(run_id)
         if state.stage == "completed" and state.report is not None:
             return state.report
+        if state.stage == "blocked":
+            raise GuardrailViolationError(
+                state.error or "Run was previously blocked by a guardrail.",
+                rule="checkpoint_blocked",
+                stage="resume",
+            )
+        if state.stage == "awaiting_human" and state.pending_interrupt is not None:
+            pending = state.pending_interrupt
+            if decision is None:
+                if self.hitl_handler is None and self.config.hitl.mode != "interactive":
+                    raise ValueError(
+                        f"Run {run_id!r} is awaiting human review at gate {pending.gate!r}; "
+                        "provide decision='approve'|'reject'|'modify'|'synthesize_now'."
+                    )
+                if self.hitl_handler is not None:
+                    resp = await self.hitl_handler.review(pending)
+                    decision = resp.decision
+                    feedback = resp.feedback or feedback
+                    modifications = resp.modifications or modifications
+            if decision is not None:
+                state.hitl_history.append(
+                    HITLRecord(
+                        request=pending,
+                        response=InterruptResponse(
+                            interrupt_id=pending.interrupt_id,
+                            decision=decision,
+                            feedback=feedback,
+                            modifications=dict(modifications or {}),
+                        ),
+                    )
+                )
+                if feedback.strip():
+                    state.human_feedback.append(feedback.strip())
+                state.pending_interrupt = None
+                state.error = None
+                if pending.stage.startswith("middleware:before_run") or state.classification is None:
+                    state.stage = "init"
+                elif pending.gate == "low_citation" and state.report is not None:
+                    state.stage = "cited"
+                else:
+                    state.stage = "researching"
+                self.checkpoints.save(state)
         if state.stage in ("killed", "failed"):
             state.error = None
         return await self._execute_state(state)
@@ -298,6 +471,8 @@ class ResearchSystem:
         await self.knowledge_store.initialize()
         rt = self._build_runtime(state)
         control: ControlLayer = rt["control"]
+        hitl: HITLManager = rt["hitl"]
+        middleware: MiddlewarePipeline = rt["middleware"]
         classifier: QueryClassifier = rt["classifier"]
         synthesizer: AnswerSynthesizer = rt["synthesizer"]
         citation_agent: CitationAgent = rt["citation_agent"]
@@ -307,6 +482,12 @@ class ResearchSystem:
         budget_reason = ""
 
         try:
+            # 0. Input Guardrail Middleware (persist initial checkpoint only after redaction)
+            if state.stage == "init":
+                guarded_query = await middleware.run_before_run(state.query, state)
+                state.query = guarded_query
+                self.checkpoints.save(state)
+
             # 1. Classify / Mode Override
             if state.classification is None:
                 req = ResearchRequest(
@@ -409,10 +590,42 @@ class ResearchSystem:
                 state.usage = report.usage
                 self.checkpoints.save(state)
 
+            assert state.report is not None
+            if (
+                hitl.find_resolved(state, "post_citation") is not None
+                or (
+                    hitl.is_gate_enabled("low_citation")
+                    and state.report.citation_coverage < self.config.hitl.min_citation_coverage
+                )
+            ):
+                cit_resp = await hitl.request_review(
+                    state,
+                    gate="low_citation",
+                    stage="post_citation",
+                    summary=(
+                        f"Citation coverage ({state.report.citation_coverage * 100:.1f}%) is below "
+                        f"threshold ({self.config.hitl.min_citation_coverage * 100:.1f}%)."
+                    ),
+                    payload={
+                        "citation_coverage": state.report.citation_coverage,
+                        "unsupported_claims": state.report.unsupported_claims,
+                    },
+                    interrupt_id="post_citation",
+                )
+                if cit_resp is not None and cit_resp.decision == "reject":
+                    raise KillSwitchError(
+                        f"Human rejected low-citation report: {cit_resp.feedback or 'rejected'}"
+                    )
+
+            # 4.5. Output Guardrail Middleware
+            state.report = await middleware.run_after_run(state.report, state=state)
+
             # 5. Persist Cross-Run Knowledge
             entries = _extract_knowledge_entries(state, findings)
             if entries:
-                await self.knowledge_store.add_entries(entries)
+                entries = await middleware.run_before_memory_write(entries, state=state)
+                if entries:
+                    await self.knowledge_store.add_entries(entries)
 
             state.stage = "completed"
             state.usage = control.budget.snapshot()
@@ -420,6 +633,56 @@ class ResearchSystem:
             assert state.report is not None
             return state.report
 
+        except HumanInterruptError as exc:
+            state.stage = "awaiting_human"
+            state.pending_interrupt = exc.request
+            state.error = str(exc)
+            state.usage = control.budget.snapshot()
+            self.checkpoints.save(state)
+            draft = state.draft or _build_fallback_draft(
+                state.query,
+                _collect_findings(state),
+                state.sources,
+                str(exc),
+            )
+            return _build_fallback_report(
+                run_id=state.run_id,
+                query=state.query,
+                mode=state.classification.mode if state.classification else mode,
+                draft=draft,
+                sources=state.sources,
+                usage=state.usage,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                status="awaiting_human",
+                error=str(exc),
+            )
+        except GuardrailViolationError as exc:
+            if (
+                self.config.guardrails.enabled
+                and self.config.guardrails.enable_pii_redaction
+            ):
+                state.query = redact_pii(state.query)[0]
+            state.stage = "blocked"
+            state.error = str(exc)
+            state.usage = control.budget.snapshot()
+            self.checkpoints.save(state)
+            draft = state.draft or _build_fallback_draft(
+                state.query,
+                _collect_findings(state),
+                state.sources,
+                str(exc),
+            )
+            return _build_fallback_report(
+                run_id=state.run_id,
+                query=state.query,
+                mode=state.classification.mode if state.classification else mode,
+                draft=draft,
+                sources=state.sources,
+                usage=state.usage,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                status="blocked",
+                error=str(exc),
+            )
         except KillSwitchError as exc:
             state.stage = "killed"
             state.error = str(exc)

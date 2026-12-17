@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import BaseModel
@@ -68,6 +68,7 @@ class ControlLayer:
         budget: BudgetTracker | None = None,
         kill_switch: KillSwitch | None = None,
         subagents_spawned: int = 0,
+        middleware: Any = None,
     ) -> None:
         self.config = config
         self.tracer = tracer
@@ -80,6 +81,7 @@ class ControlLayer:
         self._subagent_sem = asyncio.Semaphore(config.max_concurrent_subagents)
         self._subagents_spawned = subagents_spawned
         self._spawn_lock = asyncio.Lock()
+        self.middleware = middleware
 
     @property
     def subagents_spawned(self) -> int:
@@ -95,6 +97,16 @@ class ControlLayer:
         """Verify kill switch, run timeout, and budget all permit continuing."""
         self._check_kill_and_deadline()
         self.budget.check_available()
+
+    @contextmanager
+    def pause_deadline(self) -> Iterator[None]:
+        """Extend run_deadline by wall time spent waiting on human review."""
+        t0 = time.monotonic()
+        try:
+            yield
+        finally:
+            paused = max(0.0, time.monotonic() - t0)
+            self.run_deadline += paused
 
     def remaining_run_timeout(self, requested: float) -> float:
         """Cap a requested timeout by the remaining run deadline."""
@@ -127,9 +139,15 @@ class ControlLayer:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         if isinstance(exc, KillSwitchError):
-            status: Literal["killed", "budget_exceeded", "error"] = "killed"
+            status: Literal[
+                "killed", "budget_exceeded", "blocked", "awaiting_human", "error"
+            ] = "killed"
         elif isinstance(exc, BudgetExceededError):
             status = "budget_exceeded"
+        elif type(exc).__name__ == "GuardrailViolationError":
+            status = "blocked"
+        elif type(exc).__name__ == "HumanInterruptError":
+            status = "awaiting_human"
         else:
             status = "error"
         latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
@@ -181,6 +199,9 @@ class ControlLayer:
                     f"Run timeout of {self.config.run_timeout_s}s exceeded"
                 )
 
+            if self.middleware is not None:
+                messages = await self.middleware.run_before_llm(role, messages)
+
             async def _invoke() -> Any:
                 return await llm.complete_structured(
                     role,
@@ -226,6 +247,9 @@ class ControlLayer:
                 resp_model = getattr(response, "model", None)
                 if resp_model:
                     model_name = str(resp_model)
+
+            if self.middleware is not None:
+                parsed = await self.middleware.run_after_llm(role, parsed)
 
             recorded_usage = True
             await self.budget.record(usage)

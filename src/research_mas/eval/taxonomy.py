@@ -189,4 +189,22 @@ class FailureClassifier:
                 )
             )
 
+        guardrail_events = [
+            e.event_id
+            for e in trace_events
+            if e.status == "blocked" or e.error_type == "GuardrailViolationError"
+        ]
+        if report.status == "blocked" or guardrail_events:
+            failures.append(
+                FailureRecord(
+                    category=FailureCategory.GUARDRAIL_BLOCKED,
+                    severity="high",
+                    message="Run or action was blocked by a guardrail or tool policy.",
+                    evidence={
+                        "report_status": report.status,
+                        "event_ids": guardrail_events,
+                    },
+                )
+            )
+
         return failures
