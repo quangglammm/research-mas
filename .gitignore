@@ -17,3 +17,7 @@ data/
 *.db
 *.db-wal
 *.db-shm
+
+# Frontend artifacts
+ui/node_modules/
+ui/dist/

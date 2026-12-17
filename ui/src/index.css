@@ -1,0 +1,46 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.prose-dark h1,
+.prose-dark h2,
+.prose-dark h3 {
+  @apply font-semibold text-slate-100 mt-5 mb-2;
+}
+.prose-dark h1 {
+  @apply text-xl;
+}
+.prose-dark h2 {
+  @apply text-lg border-b border-slate-800 pb-1;
+}
+.prose-dark h3 {
+  @apply text-base;
+}
+.prose-dark p {
+  @apply text-slate-300 leading-relaxed mb-3 text-sm;
+}
+.prose-dark ul,
+.prose-dark ol {
+  @apply list-disc pl-5 mb-3 space-y-1 text-sm text-slate-300;
+}
+.prose-dark a {
+  @apply text-sky-400 hover:text-sky-300 underline;
+}
+.prose-dark code {
+  @apply bg-slate-800 text-amber-300 px-1.5 py-0.5 rounded text-xs font-mono;
+}
+.prose-dark pre {
+  @apply bg-slate-900 border border-slate-800 rounded-lg p-3 overflow-x-auto mb-3 text-xs;
+}
+.prose-dark pre code {
+  @apply bg-transparent p-0 text-slate-200;
+}
+.prose-dark table {
+  @apply w-full text-xs border-collapse mb-4;
+}
+.prose-dark th {
+  @apply bg-slate-900 text-slate-200 border border-slate-700 px-2.5 py-1.5 text-left;
+}
+.prose-dark td {
+  @apply border border-slate-800 px-2.5 py-1.5 text-slate-300;
+}
