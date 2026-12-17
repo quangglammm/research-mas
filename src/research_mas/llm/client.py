@@ -592,25 +592,26 @@ class MockLLMClient:
 
         if schema is ClassificationResult:
             lowered = query.lower()
-            if any(kw in lowered for kw in ("compare", "vs", "versus", "difference")):
-                return schema.model_validate(
-                    {
-                        "complexity": "compare",
-                        "mode": "pipeline",
-                        "reasoning": "Query asks for a comparison across distinct subjects or dimensions.",
-                        "estimated_subtasks": 3,
-                        "source": "classifier",
-                    }
-                )
             if any(
                 kw in lowered
-                for kw in ("deep", "analyze", "multi", "design", "tradeoff", "failure")
+                for kw in (
+                    "compare",
+                    "vs",
+                    "versus",
+                    "difference",
+                    "deep",
+                    "analyze",
+                    "multi",
+                    "design",
+                    "tradeoff",
+                    "failure",
+                )
             ):
                 return schema.model_validate(
                     {
                         "complexity": "complex",
                         "mode": "agentic",
-                        "reasoning": "Query requires deep multi-angle investigation and iterative synthesis.",
+                        "reasoning": "Query requires multi-angle comparison or deep iterative investigation.",
                         "estimated_subtasks": 3,
                         "source": "classifier",
                     }
@@ -619,7 +620,7 @@ class MockLLMClient:
                 {
                     "complexity": "simple",
                     "mode": "single",
-                    "reasoning": "Query is focused and answerable in a single research pass.",
+                    "reasoning": "Query is focused and answerable by a standalone research agent.",
                     "estimated_subtasks": 1,
                     "source": "classifier",
                 }
@@ -670,10 +671,13 @@ class MockLLMClient:
             )
 
         if schema is AgentAction:
+            system_text = "\n".join(m.content for m in messages if m.role == "system")
+            is_single_agent = "Loaded Skills:" in user_text or "Available Skills" in system_text
             step_match = _STEP_RE.search(user_text)
             step_idx = int(step_match.group(1)) - 1 if step_match else 0
             max_steps = int(step_match.group(2)) if step_match else 5
             urls = _extract_urls(user_text)
+            source_ids = _extract_source_ids(user_text)
             has_searched = (
                 bool(urls)
                 or ("[search]" in user_text.lower())
@@ -685,7 +689,51 @@ class MockLLMClient:
                 or ("fetched:" in user_text.lower())
             )
 
+            def _single_finish_payload(thought: str) -> AgentAction:
+                claim_urls = urls[:2]
+                used_sids = source_ids[:2]
+                if not used_sids and claim_urls:
+                    used_sids = [f"S{i + 1}" for i in range(len(claim_urls))]
+                c1 = f" [{used_sids[0]}]" if len(used_sids) >= 1 else ""
+                c2 = f" [{used_sids[1]}]" if len(used_sids) >= 2 else c1
+                answer_md = (
+                    f"## Overview\n\n"
+                    f"Findings for **{query}** are grounded in primary retrieved documentation{c1}.\n\n"
+                    f"## Key Findings\n\n"
+                    f"- Core mechanisms and behavior are documented directly in retrieved sources{c1}.\n"
+                    f"- Practical tradeoffs and implementation constraints are verified across collected references{c2}.\n"
+                )
+                return AgentAction(
+                    thought=thought,
+                    action="finish",
+                    title=f"Research Report: {query[:80]}",
+                    answer_markdown=answer_md,
+                    used_source_ids=used_sids,
+                    summary=f"Completed standalone research for '{query}' using {len(claim_urls)} source(s).",
+                    claims=[
+                        ExtractedClaim(
+                            claim=f"Primary source evidence clarifies key mechanisms of {query}.",
+                            evidence="Supported by fetched content and search results.",
+                            source_urls=claim_urls[:1],
+                            confidence=0.88,
+                        ),
+                        ExtractedClaim(
+                            claim=f"Retrieved references corroborate practical constraints for {query}.",
+                            evidence="Cross-checked across retrieved references.",
+                            source_urls=claim_urls[1:2] or claim_urls[:1],
+                            confidence=0.82,
+                        ),
+                    ],
+                    open_questions=[],
+                )
+
             if step_idx >= max_steps - 1:
+                if is_single_agent:
+                    return schema.model_validate(
+                        _single_finish_payload(
+                            "Reached step limit; finalizing cited answer directly."
+                        ).model_dump()
+                    )
                 claim_urls = urls[:2]
                 return schema.model_validate(
                     AgentAction(
@@ -704,6 +752,51 @@ class MockLLMClient:
                     ).model_dump()
                 )
 
+            if is_single_agent and max_steps >= 6:
+                if (
+                    "`load_skill`" in system_text
+                    and "Loaded Skills: (none)" in user_text
+                ):
+                    skill_name = (
+                        "comparative_analysis"
+                        if any(kw in query.lower() for kw in ("compare", "vs", "versus"))
+                        else "deep_research"
+                    )
+                    return schema.model_validate(
+                        AgentAction(
+                            thought=f"Load the {skill_name} skill for structured guidance.",
+                            action="tool",
+                            tool_name="load_skill",
+                            tool_args={"name": skill_name},
+                        ).model_dump()
+                    )
+                if (
+                    "`manage_plan`" in system_text
+                    and "Current Plan:\n(none yet)" in user_text
+                ):
+                    return schema.model_validate(
+                        AgentAction(
+                            thought="Initialize a focused research checklist.",
+                            action="tool",
+                            tool_name="manage_plan",
+                            tool_args={
+                                "action": "set",
+                                "items": [
+                                    {
+                                        "id": "step_1",
+                                        "task": f"Gather authoritative sources for {query[:60]}",
+                                        "status": "in_progress",
+                                    },
+                                    {
+                                        "id": "step_2",
+                                        "task": "Verify citations and synthesize final answer",
+                                        "status": "pending",
+                                    },
+                                ],
+                            },
+                        ).model_dump()
+                    )
+
             if not has_searched:
                 return schema.model_validate(
                     AgentAction(
@@ -720,6 +813,42 @@ class MockLLMClient:
                         thought="Fetch the top relevant source URL to inspect full evidence.",
                         action="fetch",
                         url=urls[0],
+                    ).model_dump()
+                )
+
+            if (
+                is_single_agent
+                and max_steps >= 6
+                and "`verify_citations`" in system_text
+                and source_ids
+                and "[verify_citations]" not in user_text.lower()
+                and step_idx < max_steps - 1
+            ):
+                draft_preview = _single_finish_payload("preview")
+                return schema.model_validate(
+                    AgentAction(
+                        thought="Run deterministic citation self-verification before finishing.",
+                        action="tool",
+                        tool_name="verify_citations",
+                        tool_args={
+                            "draft_markdown": draft_preview.answer_markdown or "",
+                            "used_source_ids": draft_preview.used_source_ids,
+                            "claims": [
+                                {
+                                    "claim": c.claim,
+                                    "source_ids": source_ids[:1],
+                                    "status": "supported",
+                                }
+                                for c in draft_preview.claims
+                            ],
+                        },
+                    ).model_dump()
+                )
+
+            if is_single_agent:
+                return schema.model_validate(
+                    _single_finish_payload(
+                        "Sufficient evidence verified; returning standalone cited answer."
                     ).model_dump()
                 )
 

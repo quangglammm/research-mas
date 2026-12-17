@@ -234,3 +234,60 @@ class HITLManager:
                 metadata={"interrupt_id": iid, "stage": stage},
             )
             return response
+
+    @staticmethod
+    async def resolve_pending_on_resume(
+        state: RunState,
+        *,
+        run_id: str,
+        decision: HITLDecisionType | None,
+        feedback: str,
+        modifications: dict[str, Any] | None,
+        handler: HumanReviewHandler | None,
+        hitl_mode: str,
+        checkpoints: Any,
+    ) -> None:
+        """Resolve a persisted awaiting_human interrupt before resuming execution."""
+        if state.stage != "awaiting_human" or state.pending_interrupt is None:
+            return
+        pending = state.pending_interrupt
+        if decision is None:
+            if handler is None and hitl_mode != "interactive":
+                raise ValueError(
+                    f"Run {run_id!r} is awaiting human review at gate {pending.gate!r}; "
+                    "provide decision='approve'|'reject'|'modify'|'synthesize_now'."
+                )
+            active_handler = handler or InteractiveCLIReviewHandler()
+            resp = await active_handler.review(pending)
+            decision = resp.decision
+            feedback = resp.feedback or feedback
+            modifications = resp.modifications or modifications
+
+        if decision is None:
+            return
+
+        state.hitl_history.append(
+            HITLRecord(
+                request=pending,
+                response=InterruptResponse(
+                    interrupt_id=pending.interrupt_id,
+                    decision=decision,
+                    feedback=feedback,
+                    modifications=dict(modifications or {}),
+                ),
+            )
+        )
+        if feedback.strip():
+            state.human_feedback.append(feedback.strip())
+        state.pending_interrupt = None
+        state.error = None
+        if (
+            pending.stage.startswith("middleware:before_run")
+            or state.classification is None
+        ):
+            state.stage = "init"
+        elif pending.gate == "low_citation" and state.report is not None:
+            state.stage = "cited"
+        else:
+            state.stage = "researching"
+        checkpoints.save(state)

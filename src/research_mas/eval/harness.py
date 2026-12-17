@@ -19,7 +19,7 @@ from research_mas.schemas import (
     JudgeScore,
 )
 
-_VALID_MODES: tuple[ExecutionMode, ...] = ("single", "pipeline", "agentic")
+_VALID_MODES: tuple[ExecutionMode, ...] = ("single", "agentic")
 
 
 def load_eval_cases(path: Path) -> list[EvalCase]:
@@ -202,7 +202,7 @@ class EvalHarness:
     async def run(
         self,
         cases: list[EvalCase],
-        arms: Sequence[str] = ("auto", "single", "pipeline", "agentic"),
+        arms: Sequence[str] = ("auto", "single", "agentic"),
         use_judge: bool = True,
     ) -> EvalReport:
         """Execute all cases across the requested arms and persist an EvalReport JSON artifact."""

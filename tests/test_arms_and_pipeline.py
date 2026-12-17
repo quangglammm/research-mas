@@ -87,7 +87,7 @@ async def test_langchain_client_repair_retry_and_token_accumulation(
         AIMessage(
             content=(
                 "<think>fixed</think>\n```json\n"
-                '{"complexity": "compare", "mode": "pipeline", "reasoning": "Comparison query", "estimated_subtasks": 3}'
+                '{"complexity": "complex", "mode": "agentic", "reasoning": "Comparison query", "estimated_subtasks": 3}'
                 "\n```"
             ),
             usage_metadata={
@@ -117,8 +117,8 @@ async def test_langchain_client_repair_retry_and_token_accumulation(
     )
 
     assert call_count == 3
-    assert parsed.complexity == "compare"
-    assert parsed.mode == "pipeline"
+    assert parsed.complexity == "complex"
+    assert parsed.mode == "agentic"
     assert resp.usage.input_tokens == 450
     assert resp.usage.output_tokens == 90
     assert resp.usage.total_tokens == 540
@@ -181,8 +181,8 @@ async def test_query_classifier_routing_consistency_and_override(
     compare_res = await classifier.classify(
         ResearchRequest(query="Compare vLLM vs SGLang")
     )
-    assert compare_res.complexity == "compare"
-    assert compare_res.mode == "pipeline"
+    assert compare_res.complexity == "complex"
+    assert compare_res.mode == "agentic"
 
     complex_res = await classifier.classify(
         ResearchRequest(query="Analyze failure modes in multi-agent systems")
@@ -213,11 +213,11 @@ async def test_query_classifier_routing_consistency_and_override(
     override_llm = MockLLMClient()
     override_classifier = QueryClassifier(override_llm, control_layer, trace_logger)
     overridden = await override_classifier.classify(
-        ResearchRequest(query="Any query", mode_override="pipeline")
+        ResearchRequest(query="Any query", mode_override="agentic")
     )
     assert len(override_llm.calls) == 0
-    assert overridden.mode == "pipeline"
-    assert overridden.complexity == "compare"
+    assert overridden.mode == "agentic"
+    assert overridden.complexity == "complex"
     assert overridden.source == "override"
     last_event = trace_logger.events[-1]
     assert last_event.component == "classifier"
@@ -240,22 +240,22 @@ async def test_single_arm_end_to_end(mock_system: ResearchSystem) -> None:
     assert report.usage.total_tokens > 0
 
 
-async def test_pipeline_arm_end_to_end_parallel_dedup(
+async def test_agentic_arm_end_to_end_parallel_dedup(
     mock_system: ResearchSystem,
 ) -> None:
-    """Verify pipeline arm fans out parallel subagents and merges deduplicated S1..SN sources."""
+    """Verify agentic arm fans out parallel subagents and merges deduplicated S1..SN sources."""
     report = await mock_system.run(
         "Compare vLLM PagedAttention vs SGLang RadixAttention",
-        mode_override="pipeline",
+        mode_override="agentic",
     )
 
     assert report.status == "completed"
-    assert report.mode == "pipeline"
+    assert report.mode == "agentic"
     assert "## References" in report.markdown
     assert len(report.sources) > 0
 
     state = mock_system.checkpoints.load(report.run_id)
-    assert len(state.rounds) == 1
+    assert len(state.rounds) >= 1
     assert len(state.rounds[0].findings) >= 2
     assert state.subagents_spawned >= 2
 
@@ -507,7 +507,7 @@ def test_select_top_sources_and_prompt_source_capping() -> None:
 
     synth_msgs = build_synthesis_messages(
         "Test synthesis capping",
-        "pipeline",
+        "agentic",
         [],
         sources,
     )

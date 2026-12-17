@@ -65,6 +65,7 @@ async def test_hitl_checkpoint_pause_and_resume_approve_and_modify(
 ) -> None:
     """Checkpoint HITL pauses at plan_approval and resumes cleanly on approve/modify."""
     cfg = temp_app_config.model_copy(deep=True)
+    cfg.control.max_rounds = 1
     cfg.hitl.enabled = True
     cfg.hitl.mode = "checkpoint"
     cfg.hitl.gates = ["plan_approval"]
@@ -77,7 +78,7 @@ async def test_hitl_checkpoint_pause_and_resume_approve_and_modify(
     )
     paused = await system.run(
         "Compare vLLM vs SGLang",
-        mode_override="pipeline",
+        mode_override="agentic",
         run_id="run_hitl_pause",
     )
     assert paused.status == "awaiting_human"
@@ -108,6 +109,7 @@ async def test_hitl_checkpoint_reject_and_synthesize_now(
 ) -> None:
     """HITL decision='reject' halts the run and decision='synthesize_now' skips subagents."""
     cfg = temp_app_config.model_copy(deep=True)
+    cfg.control.max_rounds = 1
     cfg.hitl.enabled = True
     cfg.hitl.mode = "checkpoint"
     cfg.hitl.gates = ["plan_approval"]
@@ -120,7 +122,7 @@ async def test_hitl_checkpoint_reject_and_synthesize_now(
     )
     paused_reject = await system.run(
         "Compare vLLM vs SGLang",
-        mode_override="pipeline",
+        mode_override="agentic",
         run_id="run_hitl_reject",
     )
     assert paused_reject.status == "awaiting_human"
@@ -132,7 +134,7 @@ async def test_hitl_checkpoint_reject_and_synthesize_now(
 
     paused_synth = await system.run(
         "Compare vLLM vs SGLang",
-        mode_override="pipeline",
+        mode_override="agentic",
         run_id="run_hitl_synth",
     )
     assert paused_synth.status == "awaiting_human"
@@ -222,6 +224,7 @@ async def test_hitl_interactive_gates_and_deadline_pause(
 async def test_eval_harness_forces_hitl_off(temp_app_config: AppConfig) -> None:
     """EvalHarness forces hitl.enabled=False so benchmarks never hang even if enabled in config."""
     cfg = temp_app_config.model_copy(deep=True)
+    cfg.control.max_rounds = 1
     cfg.hitl.enabled = True
     cfg.hitl.mode = "checkpoint"
     cfg.hitl.gates = ["plan_approval"]
@@ -239,10 +242,10 @@ async def test_eval_harness_forces_hitl_off(temp_app_config: AppConfig) -> None:
     case = EvalCase(
         case_id="hitl_off_eval",
         query="Compare vLLM vs SGLang",
-        expected_complexity="compare",
-        expected_mode="pipeline",
+        expected_complexity="complex",
+        expected_mode="agentic",
     )
-    eval_report = await harness.run([case], arms=["pipeline"], use_judge=False)
+    eval_report = await harness.run([case], arms=["agentic"], use_judge=False)
     assert eval_report.results[0].report_status == "completed"
 
 
@@ -300,7 +303,7 @@ async def test_hitl_resume_with_fresh_default_config_honors_decision(
     )
     paused_reject = await system1.run(
         "Compare vLLM vs SGLang",
-        mode_override="pipeline",
+        mode_override="agentic",
         run_id="run_fresh_reject",
     )
     assert paused_reject.status == "awaiting_human"
@@ -322,7 +325,7 @@ async def test_hitl_resume_with_fresh_default_config_honors_decision(
 
     paused_synth = await system1.run(
         "Compare vLLM vs SGLang",
-        mode_override="pipeline",
+        mode_override="agentic",
         run_id="run_fresh_synth",
     )
     assert paused_synth.status == "awaiting_human"
@@ -375,6 +378,7 @@ async def test_hitl_parallel_subagent_interrupt_preserves_sibling_findings_and_s
 ) -> None:
     """Parallel HumanInterruptError preserves completed sibling findings, and interactive prompts serialize."""
     cfg = temp_app_config.model_copy(deep=True)
+    cfg.control.max_rounds = 1
     cfg.hitl.enabled = True
     cfg.hitl.mode = "checkpoint"
     cfg.hitl.gates = ["high_risk_tool"]
@@ -451,7 +455,7 @@ async def test_hitl_parallel_subagent_interrupt_preserves_sibling_findings_and_s
     )
     paused = await system.run(
         "Compare safe vs risky",
-        mode_override="pipeline",
+        mode_override="agentic",
         run_id="run_parallel_hitl",
     )
     assert paused.status == "awaiting_human"

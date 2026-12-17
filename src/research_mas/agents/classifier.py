@@ -16,25 +16,22 @@ from research_mas.schemas import (
 
 _MODE_TO_COMPLEXITY: dict[ExecutionMode, QueryComplexity] = {
     "single": "simple",
-    "pipeline": "compare",
     "agentic": "complex",
 }
 
 _COMPLEXITY_TO_MODE: dict[QueryComplexity, ExecutionMode] = {
     "simple": "single",
-    "compare": "pipeline",
     "complex": "agentic",
 }
 
 _MODE_DEFAULT_SUBTASKS: dict[ExecutionMode, int] = {
     "single": 1,
-    "pipeline": 3,
     "agentic": 3,
 }
 
 
 class QueryClassifier:
-    """Routes incoming research queries to single, pipeline, or agentic execution."""
+    """Routes incoming research queries to single or agentic execution."""
 
     def __init__(
         self,

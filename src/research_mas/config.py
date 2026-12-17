@@ -61,7 +61,7 @@ class ControlConfig(BaseModel):
     max_concurrent_subagents: int = Field(default=4, ge=1)
     max_total_subagents: int = Field(default=12, ge=1)
     max_rounds: int = Field(default=3, ge=1)
-    max_single_agent_steps: int = Field(default=6, ge=1)
+    max_single_agent_steps: int = Field(default=10, ge=1)
     max_subagent_steps: int = Field(default=5, ge=1)
     llm_timeout_s: float = Field(default=90.0, gt=0.0)
     tool_timeout_s: float = Field(default=20.0, gt=0.0)
@@ -76,6 +76,7 @@ class StorageConfig(BaseModel):
     """Filesystem and SQLite persistence configuration."""
 
     data_dir: Path = Path("data")
+    skills_dir: Path | None = None
     cache_ttl_seconds: int = Field(default=86_400, ge=1)
     fetch_max_chars: int = Field(default=12_000, ge=100)
 
@@ -162,7 +163,16 @@ class GuardrailConfig(BaseModel):
 
 def _default_agent_tool_policies() -> dict[str, list[str]]:
     return {
-        "single_agent": ["web_search", "web_fetch", "knowledge_search"],
+        "single_agent": [
+            "web_search",
+            "web_fetch",
+            "knowledge_search",
+            "load_skill",
+            "manage_plan",
+            "scratchpad",
+            "inspect_source",
+            "verify_citations",
+        ],
         "search_subagent": ["web_search", "web_fetch"],
         "memory_subagent": ["knowledge_search"],
         "classifier": [],
@@ -273,6 +283,8 @@ class AppConfig(BaseModel):
             if data_dir is not None
             else Path(os.getenv("RESEARCH_MAS_DATA_DIR", "data"))
         )
+        skills_dir_env = os.getenv("RESEARCH_MAS_SKILLS_DIR")
+        resolved_skills_dir = Path(skills_dir_env) if skills_dir_env else None
         resolved_mock = (
             use_mock
             if use_mock is not None
@@ -314,7 +326,7 @@ class AppConfig(BaseModel):
         return cls(
             models=models,
             control=ControlConfig(**control_kwargs),
-            storage=StorageConfig(data_dir=resolved_dir),
+            storage=StorageConfig(data_dir=resolved_dir, skills_dir=resolved_skills_dir),
             guardrails=guardrails_cfg,
             tools=ToolsConfig(),
             hitl=hitl_cfg,

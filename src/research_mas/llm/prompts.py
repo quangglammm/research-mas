@@ -12,6 +12,7 @@ from research_mas.schemas import (
     ExecutionMode,
     FinalReport,
     KnowledgeEntry,
+    PlanStep,
     ResearchPlan,
     RoundState,
     SourceDocument,
@@ -162,9 +163,8 @@ def build_classifier_messages(query: str) -> list[LLMMessage]:
     system = (
         "You are a research routing classifier. Analyze the user's query and choose the "
         "most appropriate complexity tier and execution mode:\n"
-        "- simple -> single: factual, focused, or single-topic lookups.\n"
-        "- compare -> pipeline: side-by-side evaluations or comparisons across multiple items.\n"
-        "- complex -> agentic: deep, open-ended, architectural, multi-part, or tradeoff analysis.\n"
+        "- simple -> single: focused lookups or single-topic questions handled by one autonomous research agent.\n"
+        "- complex -> agentic: side-by-side comparisons, architectural tradeoffs, multi-part, or deep investigations.\n"
         "Provide concise reasoning and estimated_subtasks (1-12)."
     )
     user = f"Query: {query}"
@@ -172,6 +172,23 @@ def build_classifier_messages(query: str) -> list[LLMMessage]:
         LLMMessage(role="system", content=system),
         LLMMessage(role="user", content=user),
     ]
+
+
+def _format_plan_steps(plan: list[PlanStep]) -> str:
+    if not plan:
+        return "(none yet)"
+    return "\n".join(
+        f"- [{s.status}] ({s.id}) {s.task}" + (f" — {s.notes}" if s.notes else "")
+        for s in plan
+    )
+
+
+def _format_scratchpad_summary(scratchpad: dict[str, str]) -> str:
+    if not scratchpad:
+        return "(empty)"
+    return "\n".join(
+        f"- {k}: {_truncate(v, 300)}" for k, v in scratchpad.items()
+    )
 
 
 def build_single_agent_messages(
@@ -182,23 +199,39 @@ def build_single_agent_messages(
     max_steps: int,
     *,
     tools_description: str = "",
+    skills_catalog: str = "",
+    loaded_skills: list[str] | None = None,
+    agent_plan: list[PlanStep] | None = None,
+    scratchpad: dict[str, str] | None = None,
     human_feedback: list[str] | None = None,
 ) -> list[LLMMessage]:
-    """Build messages for a single-agent ReAct research step."""
+    """Build messages for a standalone single-agent ReAct research step."""
     tools_block = (
         f"\nAssigned Tools:\n{tools_description}\n"
         if tools_description
         else ""
     )
+    skills_block = (
+        f"\nAvailable Skills (call `load_skill` to load full instructions):\n{skills_catalog}\n"
+        if skills_catalog
+        else ""
+    )
+    loaded_block = ", ".join(loaded_skills or []) or "(none)"
     system = (
-        "You are a focused research agent operating in a ReAct loop. "
-        "At each step choose one action:\n"
+        "You are an autonomous standalone research agent operating in a bounded ReAct loop. "
+        "You handle the entire research task end-to-end without delegating to other agents. "
+        "At each step choose one AgentAction:\n"
         "- 'search': provide `query` and `max_results` to discover relevant URLs.\n"
         "- 'fetch': provide `url` from discovered results to read full page content.\n"
-        "- 'tool': invoke an assigned tool by setting `tool_name` and `tool_args`.\n"
-        "- 'finish': provide `summary`, extracted `claims` (with `source_urls`), and `open_questions`.\n"
-        "Always finish on or before the final step with grounded claims."
+        "- 'tool': invoke an assigned tool by setting `tool_name` and `tool_args` "
+        "(e.g. `load_skill`, `manage_plan`, `scratchpad`, `inspect_source`, `verify_citations`, `knowledge_search`).\n"
+        "- 'finish': produce the final cited answer directly by setting `title`, "
+        "`answer_markdown` (clear structured Markdown with inline `[S1]`, `[S2]` source markers—do NOT write a `## References` section), "
+        "`used_source_ids` (e.g. ['S1', 'S2']), `summary`, `claims` (with `source_urls`), and `open_questions`.\n"
+        "Use `load_skill` and `manage_plan` when helpful, run `verify_citations` before finishing if sources were collected, "
+        "and always finish on or before the final step with grounded inline `[S#]` citations."
         f"{tools_block}"
+        f"{skills_block}"
     )
     feedback_block = (
         "\nHuman Guidance:\n"
@@ -210,47 +243,12 @@ def build_single_agent_messages(
     user = (
         f"Query: {query}\n"
         f"Step {step_idx + 1} of {max_steps}\n"
-        f"{feedback_block}\n"
+        f"Loaded Skills: {loaded_block}\n\n"
+        f"Current Plan:\n{_format_plan_steps(agent_plan or [])}\n\n"
+        f"Scratchpad:\n{_format_scratchpad_summary(scratchpad or {})}"
+        f"{feedback_block}\n\n"
         f"Action History:\n{_format_history(history_steps)}\n\n"
         f"Sources Collected So Far:\n{sources_summary.strip() or '(none yet)'}"
-    )
-    return [
-        LLMMessage(role="system", content=system),
-        LLMMessage(role="user", content=user),
-    ]
-
-
-def build_pipeline_plan_messages(
-    query: str,
-    max_subagents: int,
-    *,
-    available_tools: list[str] | None = None,
-    human_feedback: list[str] | None = None,
-) -> list[LLMMessage]:
-    """Build messages for fixed parallel fan-out planning."""
-    tools_note = (
-        f"\nAvailable worker tools: {', '.join(available_tools)}. "
-        "You may optionally scope each SubagentBrief's `allowed_tools` to a subset of these."
-        if available_tools
-        else ""
-    )
-    system = (
-        "You are a research planner for a fixed parallel pipeline. "
-        "Decompose the query into independent, non-overlapping subtasks (each as a SubagentBrief) "
-        "that can execute concurrently. Respect the maximum subagent limit."
-        f"{tools_note}"
-    )
-    feedback_block = (
-        "\n\nHuman Guidance:\n" + "\n".join(f"- {fb}" for fb in human_feedback)
-        if human_feedback
-        else ""
-    )
-    user = (
-        f"Query: {query}\n"
-        f"Maximum subagents: {max_subagents}\n\n"
-        "Design a ResearchPlan with goal, strategy, 1 to "
-        f"{max_subagents} focused SubagentBrief subtasks, and clear done_criteria."
-        f"{feedback_block}"
     )
     return [
         LLMMessage(role="system", content=system),

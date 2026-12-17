@@ -1,17 +1,27 @@
-"""Structured JSONL trace logging and run summary aggregation."""
+"""Structured JSONL trace logging, pluggable sinks, and run summary aggregation."""
 
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+from research_mas.observability.events import JsonlFileSink, TraceSink
 from research_mas.schemas import TokenUsage, TraceEvent, TraceSummary
 
 
 class TraceLogger:
-    """Append-only JSONL trace logger for a single research run."""
+    """Sink-based trace logger for a single research run."""
 
-    def __init__(self, run_id: str, traces_dir: Path) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        traces_dir: Path,
+        *,
+        sinks: Sequence[TraceSink] | None = None,
+        extra_sinks: Sequence[TraceSink] | None = None,
+    ) -> None:
         self.run_id = run_id
         self.traces_dir = Path(traces_dir)
         self.path = self.traces_dir / f"{run_id}.jsonl"
@@ -19,18 +29,54 @@ class TraceLogger:
         self._lock = threading.Lock()
         self.traces_dir.mkdir(parents=True, exist_ok=True)
 
+        if sinks is not None:
+            self._sinks: list[TraceSink] = list(sinks)
+        else:
+            self._sinks = [JsonlFileSink(self.path)]
+        if extra_sinks:
+            self._sinks.extend(extra_sinks)
+
+    def add_sink(self, sink: TraceSink) -> None:
+        """Attach an additional TraceSink at runtime."""
+        with self._lock:
+            self._sinks.append(sink)
+
     def log(self, event: TraceEvent) -> None:
-        """Validate, persist as one JSONL line, and record an event in memory."""
+        """Validate, record in memory, and dispatch an event to all configured sinks."""
         if event.run_id != self.run_id:
             raise ValueError(
                 f"TraceEvent run_id {event.run_id!r} does not match TraceLogger run_id {self.run_id!r}"
             )
-        line = event.model_dump_json()
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(line + "\n")
             self.events.append(event)
+            sinks = list(self._sinks)
+        for sink in sinks:
+            sink.emit(event)
+
+    def emit_lifecycle(
+        self,
+        event_type: str,
+        *,
+        component: str = "lifecycle",
+        step_name: str,
+        agent_id: str = "main",
+        round_idx: int | None = None,
+        status: str = "ok",
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Convenience helper to emit a non-LLM/non-tool lifecycle TraceEvent."""
+        self.log(
+            TraceEvent(
+                run_id=self.run_id,
+                event_type=event_type,
+                component=component,
+                step_name=step_name,
+                agent_id=agent_id,
+                round_idx=round_idx,
+                status=status,  # type: ignore[arg-type]
+                metadata=dict(metadata or {}),
+            )
+        )
 
     def summarize(self) -> TraceSummary:
         """Compute a TraceSummary over all logged events for this run."""
@@ -63,13 +109,19 @@ class TraceLogger:
         errors: list[str] = []
 
         for event in events:
-            is_llm = event.model is not None or (
-                event.total_tokens > 0 and event.cache_hit is None
+            is_trace = event.event_type == "trace"
+            is_llm = is_trace and (
+                event.model is not None
+                or (event.total_tokens > 0 and event.cache_hit is None)
             )
-            is_tool = (not is_llm) and (
-                event.cache_hit is not None
-                or event.component == "tool"
-                or event.component.startswith("tool.")
+            is_tool = (
+                is_trace
+                and (not is_llm)
+                and (
+                    event.cache_hit is not None
+                    or event.component == "tool"
+                    or event.component.startswith("tool.")
+                )
             )
             if is_llm:
                 total_llm_calls += 1

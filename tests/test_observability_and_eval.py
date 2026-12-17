@@ -350,10 +350,10 @@ async def test_llm_judge_scores_report(control_layer: ControlLayer) -> None:
     assert score.reasoning
 
 
-async def test_eval_harness_runs_four_arms_and_formats_table(
+async def test_eval_harness_runs_three_arms_and_formats_table(
     temp_app_config: AppConfig,
 ) -> None:
-    """Verify EvalHarness loads sample_benchmark.json subset, runs 4 arms, saves JSON, and formats Markdown."""
+    """Verify EvalHarness loads sample_benchmark.json subset, runs 3 arms, saves JSON, and formats Markdown."""
     benchmark_path = (
         Path(__file__).resolve().parents[1] / "evals" / "sample_benchmark.json"
     )
@@ -378,7 +378,7 @@ async def test_eval_harness_runs_four_arms_and_formats_table(
         traces_dir=temp_app_config.storage.traces_dir,
     )
 
-    arms = ["auto", "single", "pipeline", "agentic"]
+    arms = ["auto", "single", "agentic"]
     eval_report = await harness.run(subset, arms=arms, use_judge=True)
 
     assert eval_report.arms == arms

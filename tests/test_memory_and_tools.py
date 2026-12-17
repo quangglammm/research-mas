@@ -204,7 +204,7 @@ async def test_checkpoint_store_atomic_save_load_exists_and_list_runs(
         run_id="run_mid",
         query="Mid query",
         stage="researching",
-        mode_override="pipeline",
+        mode_override="single",
     )
     store.save(state_mid)
 

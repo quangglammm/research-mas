@@ -9,8 +9,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-QueryComplexity = Literal["simple", "compare", "complex"]
-ExecutionMode = Literal["single", "pipeline", "agentic"]
+QueryComplexity = Literal["simple", "complex"]
+ExecutionMode = Literal["single", "agentic"]
 ToolRiskLevel = Literal["read_only", "network", "write", "high_risk"]
 HITLGateType = Literal[
     "plan_approval",
@@ -178,9 +178,21 @@ class AgentAction(BaseModel):
     max_results: int = Field(default=5, ge=1, le=15)
     tool_name: str | None = None
     tool_args: dict[str, Any] = Field(default_factory=dict)
+    title: str | None = None
+    answer_markdown: str | None = None
+    used_source_ids: list[str] = Field(default_factory=list)
     summary: str | None = None
     claims: list[ExtractedClaim] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
+
+
+class PlanStep(BaseModel):
+    """Structured checklist step tracked by an agent via manage_plan."""
+
+    id: str = Field(min_length=1)
+    task: str = Field(min_length=1)
+    status: Literal["pending", "in_progress", "done"] = "pending"
+    notes: str = ""
 
 
 class RoundState(BaseModel):
@@ -310,6 +322,10 @@ class RunState(BaseModel):
     plan: ResearchPlan | None = None
     rounds: list[RoundState] = Field(default_factory=list)
     single_agent_findings: SubagentFindings | None = None
+    loaded_skills: list[str] = Field(default_factory=list)
+    agent_plan: list[PlanStep] = Field(default_factory=list)
+    scratchpad: dict[str, str] = Field(default_factory=dict)
+    single_agent_history: list[str] = Field(default_factory=list)
     sources: dict[str, SourceDocument] = Field(default_factory=dict)
     draft: AnswerDraft | None = None
     report: FinalReport | None = None
@@ -329,6 +345,9 @@ class TraceEvent(BaseModel):
     event_id: str = Field(default_factory=lambda: new_id("evt"))
     run_id: str
     timestamp: str = Field(default_factory=utc_now_iso)
+    event_type: str = "trace"
+    span_id: str | None = None
+    parent_span_id: str | None = None
     component: str
     step_name: str
     agent_id: str = "main"

@@ -271,6 +271,17 @@ class OrchestratorArm:
         if not pending_briefs:
             return
 
+        if self.control.tracer is not None:
+            for brief in pending_briefs:
+                self.control.tracer.emit_lifecycle(
+                    "subagent_started",
+                    component="orchestrator",
+                    step_name="spawn_subagent",
+                    agent_id=brief.brief_id,
+                    round_idx=round_idx,
+                    metadata={"objective": brief.objective},
+                )
+
         results = await asyncio.gather(
             *(
                 self.subagent.run(brief, round_idx=round_idx, state=state)
@@ -322,6 +333,21 @@ class OrchestratorArm:
         state.subagents_spawned = self.control.subagents_spawned
         state.usage = self.control.budget.snapshot()
         self.checkpoints.save(state)
+        if self.control.tracer is not None:
+            for finding in new_findings_by_id.values():
+                self.control.tracer.emit_lifecycle(
+                    "subagent_finished",
+                    component="orchestrator",
+                    step_name="subagent_done",
+                    agent_id=finding.brief_id,
+                    round_idx=round_idx,
+                    status="ok" if finding.status in ("ok", "partial") else "error",
+                    metadata={
+                        "finding_status": finding.status,
+                        "source_count": len(finding.sources),
+                        "claim_count": len(finding.claims),
+                    },
+                )
         if pending_interrupt is not None:
             raise pending_interrupt
 

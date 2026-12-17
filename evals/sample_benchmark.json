@@ -29,8 +29,8 @@
   {
     "case_id": "case_vllm_vs_sglang",
     "query": "Compare vLLM PagedAttention vs SGLang RadixAttention for structured JSON and multi-turn serving.",
-    "expected_complexity": "compare",
-    "expected_mode": "pipeline",
+    "expected_complexity": "complex",
+    "expected_mode": "agentic",
     "key_facts": [
       "vLLM uses PagedAttention with fixed-size KV blocks, continuous batching, and Automatic Prefix Caching (APC).",
       "SGLang uses RadixAttention to retain KV caches in an LRU-managed radix tree across multi-turn conversations and agent loops.",
@@ -42,8 +42,8 @@
   {
     "case_id": "case_single_vs_multi_agent",
     "query": "Compare single-agent ReAct loops vs fixed pipeline and multi-agent orchestrator-worker architectures.",
-    "expected_complexity": "compare",
-    "expected_mode": "pipeline",
+    "expected_complexity": "complex",
+    "expected_mode": "agentic",
     "key_facts": [
       "Single-Agent ReAct has minimal coordination overhead and low token cost for focused lookups, but suffers context bloat on broad multi-source queries.",
       "Fixed Fan-Out Pipelines plan subtasks once and run workers in parallel for predictable cost, but cannot adapt when initial searches miss key facts.",
