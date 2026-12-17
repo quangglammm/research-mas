@@ -220,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("query", help="Research question to investigate")
     p_run.add_argument(
         "--mode",
-        choices=["single", "pipeline", "agentic"],
+        choices=["single", "agentic"],
         default=None,
         help="Override classifier mode",
     )
@@ -302,7 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument(
         "--arms",
-        default="auto,single,pipeline,agentic",
+        default="auto,single,agentic",
         help="Comma-separated arms to compare",
     )
     p_eval.add_argument("--no-judge", action="store_true", help="Skip LLMJudge scoring")
@@ -333,7 +333,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--reason", default="Killed via CLI", help="Reason message written to kill file"
     )
 
+    p_serve = sub.add_parser(
+        "serve", parents=[common], help="Start FastAPI server for the interactive UI and trace API"
+    )
+    p_serve.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
+    p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default 8000)")
+
     return parser
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from research_mas.api.app import create_app
+
+    config = _build_config(args)
+    application = create_app(config)
+    uvicorn.run(application, host=args.host, port=args.port)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -354,6 +371,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_cmd_knowledge_search(args))
     if args.command == "kill":
         return _cmd_kill(args)
+    if args.command == "serve":
+        return _cmd_serve(args)
 
     parser.print_help()
     return 2
